@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lab 8 – Designing your own levels</title>
+<link rel="stylesheet" href="style.css">
+<script src="labs.js" defer></script>
+</head>
+<body>
+<nav class="top"><a href="index.html">Index</a><a href="lab07-doors-levels.html">← Lab 7</a><a href="lab09-real-doom.html">Lab 9 →</a></nav>
+<main>
+<h1>Lab 8 – Designing your own levels</h1>
+<p class="meta">Time: open-ended (2–4 hours for the core) · New Rust: refactoring for reuse, <code>Option::get_or_insert</code>, more tests · New idea: level design, balancing with arithmetic, tooling</p>
+
+<div class="box goal"><span class="tag">Goal</span>
+Prove that you can extend the game <b>without any guidance</b>: design, build, check, balance and play a third level (<code>e1m3.txt</code>) of your own, and write a small analysis tool that tells you whether a level is sane. Then pick extensions from the menu at the end.
+</div>
+
+<h2>1. The level format: reference card</h2>
+<table>
+<tr><th>Char</th><th>Meaning</th><th>Notes</th></tr>
+<tr><td><code>#</code></td><td>Brick wall</td><td>cell type 1</td></tr>
+<tr><td><code>%</code></td><td>Stone wall</td><td>cell type 2</td></tr>
+<tr><td><code>=</code></td><td>Tech wall</td><td>cell type 3</td></tr>
+<tr><td><code>D</code></td><td>Door</td><td>Slides open when you press <kbd>E</kbd> within 1.5 cells. Closes after 3 s. Monsters cannot open doors.</td></tr>
+<tr><td><code>.</code></td><td>Floor</td><td></td></tr>
+<tr><td><code>P</code></td><td>Player start</td><td>Exactly one. Faces east.</td></tr>
+<tr><td><code>E</code></td><td>Enemy</td><td>60 health = 3 pistol hits. Idle until it sees you.</td></tr>
+<tr><td><code>h</code></td><td>Health pack</td><td>+25, only picked up when health &lt; 100.</td></tr>
+<tr><td><code>a</code></td><td>Ammo</td><td>+10 bullets.</td></tr>
+<tr><td><code>X</code></td><td>Exit</td><td>At least one. Touching it ends the level.</td></tr>
+<tr><td>space</td><td>Void</td><td>Only allowed <em>behind</em> walls. If floor touches it, the level is rejected.</td></tr>
+<tr><td><code>;</code></td><td>Comment line</td><td>A line starting with <code>;</code> is ignored.</td></tr>
+</table>
+<p>Rules: all rows may have different lengths (short ones end in void). The play area must be completely enclosed by walls or doors. Files go in <code>levels/</code>, are loaded alphabetically, and need the extension <code>.txt</code>. Check them with <code>cargo run -- --check</code>.</p>
+
+<h2>2. A level-design workflow that works</h2>
+<ol>
+<li><b>Paper first.</b> Squared paper, one square per cell. Draw the <em>flow</em> as arrows: where does the player start, where do they go, how do they come back? Mark the exit.</li>
+<li><b>Blocking pass.</b> Type only walls, floor, <code>P</code> and <code>X</code>. Run <code>--check</code>. Walk through it. Does it feel too big or too cramped? (A room of 8×8 cells is a decent fight arena; 3-wide corridors feel generous.)</li>
+<li><b>Population pass.</b> Add doors, then enemies, then pickups.</li>
+<li><b>Play it three times</b> and note: where did you die? where were you bored? where did you get lost?</li>
+<li><b>Commit.</b> One commit per design iteration: <code>git log</code> becomes your design diary.</li>
+</ol>
+
+<h2>3. Design principles taken from Doom</h2>
+<ul>
+<li><b>Landmarks.</b> Players navigate by memorable places. Vary wall textures between areas (brick for the entry hall, tech for the reactor): you already have three textures.</li>
+<li><b>Loops and shortcuts.</b> Doom levels reward exploration with loops that return to the start through a door that can only be opened from one side.</li>
+<li><b>Sightlines decide fights.</b> A monster that sees you from 10 cells away has several seconds to shoot you. Break sightlines with pillars (like the <code>%%</code> blocks) so that monsters have to come to you.</li>
+<li><b>Doors are chokepoints and reveals.</b> Opening a door onto a lit room with monsters is a classic moment. Closed doors also stop monsters from joining a fight early.</li>
+<li><b>Teach, test, twist.</b> Introduce a mechanic safely (one monster, one door), test it (two monsters, a pillar), twist it (a monster behind a door you open from the other side).</li>
+<li><b>Resources before fights.</b> Place ammo <em>before</em> a big fight, health <em>after</em> it.</li>
+<li><b>Pacing.</b> Alternate high and low tension. Never put three tough fights in a row.</li>
+</ul>
+
+<h2>4. Balance with arithmetic, not guesswork</h2>
+<p>From the numbers in <code>game.rs</code> (check them in your code):</p>
+<ul>
+<li>A monster has 60 health, the pistol does 25 per hit: <b>3 hits per monster</b>.</li>
+<li>One shot every 0.35 s: killing one monster takes at least ~1 s.</li>
+<li>A monster attacks every 1.2 s with a 60% chance of 5–10 damage (mean 7.5): <b>3.75 damage per second</b> while it has line of sight. A player with 100 health survives ≈ 27 s of attention from one monster, or ≈ 9 s from three.</li>
+<li>Not every shot hits. Plan for ~4–5 bullets per monster, i.e. <b>ammo supply ≥ 1.5 × (3 × monsters)</b> as a minimum. The player starts with 30 bullets.</li>
+<li>A health pack is worth 25, i.e. ≈ 7 s of one monster's fire.</li>
+</ul>
+<p><b>Worksheet.</b> For E1M1 (3 monsters, 1 ammo box, 1 health pack) and E1M2 (4 monsters, 1 ammo box, 1 health pack): compute minimum bullets needed, bullets available (start 30 + pickups; the second level carries over what remains), and the expected damage if all monsters in one room shoot at you for 5 seconds. Is the game too easy? Which number would you change, and where?</p>
+
+<h2>Tasks</h2>
+
+<h3>8.1 Build <code>levels/e1m3.txt</code></h3>
+<p>Design a third level with all of these constraints:</p>
+<ul class="tasks">
+<li><label><input type="checkbox" data-id="d1"> At least <b>three distinct areas</b> connected by at least <b>two doors</b>.</label></li>
+<li><label><input type="checkbox" data-id="d2"> All three wall types are used, each to mark a different area.</label></li>
+<li><label><input type="checkbox" data-id="d3"> At least <b>6 monsters</b>, and at least one that can only be reached by opening a door.</label></li>
+<li><label><input type="checkbox" data-id="d4"> Ammo supply ≥ 1.5 × bullets needed to kill everyone (see the worksheet).</label></li>
+<li><label><input type="checkbox" data-id="d5"> A health pack <em>after</em> the biggest fight, not before.</label></li>
+<li><label><input type="checkbox" data-id="d6"> At least one <b>loop</b>: a route that leads back to an earlier area by a different way.</label></li>
+<li><label><input type="checkbox" data-id="d7"> It passes <code>cargo run -- --check</code> and you can finish it without dying, but not trivially.</label></li>
+</ul>
+<script type="text/plain" class="code" data-file="levels/e1m3.txt  (empty template, 30 x 16; edit freely)">
+; E1M3 - <your title>
+; Remember: every row may have a different length, but floor must never touch the outside.
+##############################
+#P...........................#
+#............................#
+#............................#
+#............................#
+#............................#
+#............................#
+#............................#
+#............................#
+#............................#
+#............................#
+#............................#
+#............................#
+#............................#
+#...........................X#
+##############################
+</script>
+<p>(That template is a single huge room: boring on purpose. Your job is to subdivide it.)</p>
+
+<h3>8.2 Write a level analysis tool</h3>
+<p>The validator catches leaks, but it does not tell you that the exit is behind a wall of your own making. Build <code>cargo run -- --stats</code>, which for every level prints:</p>
+<pre style="background:#14171c;color:#e6e1d6;padding:.8rem;border-radius:6px;font-size:14px">e1m1  24x11   monsters 3   health 1   ammo 1
+      shots needed (min) 9   bullets available 40   ratio 4.4
+      unreachable things: none
+e1m3  30x16   monsters 6   health 2   ammo 1
+      shots needed (min) 18   bullets available 40   ratio 2.2
+      WARNING: exit not reachable</pre>
+<p>Specification:</p>
+<ol>
+<li>Refactor <code>validate</code>: pull the flood fill out into <code>pub fn reachable(&amp;self) -&gt; (Vec&lt;bool&gt;, Option&lt;(usize, usize)&gt;)</code> returning which cells the player can walk to (doors count as walkable) and where the first leak was found, if any. <code>validate</code> then becomes a thin wrapper. Run the existing tests after the refactor. They must still pass without any edits: that is the point of tests.</li>
+<li>Add <code>--stats</code> to <code>main</code> (like <code>--check</code>, before opening a window).</li>
+<li>For every spawn, test whether its cell is reachable. Print a warning for each unreachable thing, and an extra warning if the exit is unreachable.</li>
+<li>Compute the bullet ratio as in the worksheet (the player starts with 30 bullets; add 10 per ammo box).</li>
+<li>Add a unit test with a small map that has an unreachable ammo box behind a wall.</li>
+</ol>
+<details><summary>Hint – the shape of the refactor</summary>
+<p>Keep the BFS loop as is. Replace each <code>return Err(...)</code> with remembering the first leak position (<code>leak.get_or_insert((x, y))</code> on an <code>Option</code>) and continue, so the fill still completes. At the end return <code>(seen, leak)</code>. In <code>validate</code>: <code>let (_, leak) = self.reachable(); match leak { Some((x, y)) =&gt; Err(...), None =&gt; Ok(()) }</code>. The two kinds of leak (map edge and void) can share one message if you like.</p>
+</details>
+<details class="solution"><summary>Reference solution – <code>reachable</code></summary>
+<script type="text/plain" class="code" data-file="src/level.rs">
+    /// Flood fill from the player start. Returns, per cell, whether the player could walk there
+    /// (doors count as walkable) and the first position where the fill touched the map edge or the void.
+    pub fn reachable(&self) -> (Vec<bool>, Option<(usize, usize)>) {
+        let mut seen = vec![false; self.w * self.h];
+        let mut leak = None;
+        let mut queue = VecDeque::new();
+        let (sx, sy) = (self.start.0 as usize, self.start.1 as usize);
+        seen[sy * self.w + sx] = true;
+        queue.push_back((sx, sy));
+        while let Some((x, y)) = queue.pop_front() {
+            for (dx, dy) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x as i32 + dx;
+                let ny = y as i32 + dy;
+                if nx < 0 || ny < 0 || nx >= self.w as i32 || ny >= self.h as i32 {
+                    leak.get_or_insert((x, y));
+                    continue;
+                }
+                let i = ny as usize * self.w + nx as usize;
+                match self.cells[i] {
+                    VOID => {
+                        leak.get_or_insert((x, y));
+                    }
+                    0 | DOOR if !seen[i] => {
+                        seen[i] = true;
+                        queue.push_back((nx as usize, ny as usize));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (seen, leak)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        match self.reachable().1 {
+            Some((x, y)) => Err(format!("{}: level leaks (floor touches the map edge or empty space) near column {x}, row {y}", self.name)),
+            None => Ok(()),
+        }
+    }
+</script>
+<p>Careful: the existing tests look for the word "leaks" in the message; the new message still contains it. The statistics printing is left to you.</p>
+</details>
+
+<h2>5. How to add a feature without help</h2>
+<p>Your skills stay sharp when you can take "I want X" to working code on your own. A repeatable method:</p>
+<ol>
+<li><b>Write the spec in three sentences</b>: what the player sees/does, what data it needs, what can go wrong.</li>
+<li><b>List the modules you will touch</b> and why. (Rendering? Data format? Rules? Input?) If the list is long, the feature is too big: cut it.</li>
+<li><b>Write a failing test</b> for the rule part, if there is one.</li>
+<li><b>Implement the smallest slice</b> that shows up on screen, even if ugly.</li>
+<li><b>Commit</b>, then improve.</li>
+<li><b>Write down what surprised you.</b> That is the learning.</li>
+</ol>
+
+<h2>6. Extension menu</h2>
+<table>
+<tr><th>Feature</th><th>What it teaches</th><th>Difficulty</th></tr>
+<tr><td>Mouse look (turning)</td><td>Input deltas, sensitivity, cursor grabbing (<a href="https://docs.rs/minifb/latest/minifb/struct.Window.html#method.get_unscaled_mouse_pos"><code>get_unscaled_mouse_pos</code></a> or <code>get_mouse_pos</code> with <code>MouseMode</code>)</td><td>★</td></tr>
+<tr><td>Minimap overlay (reuse the top-down code)</td><td>Reusing views, alpha blending</td><td>★</td></tr>
+<tr><td>Coloured keys and locked doors</td><td>Data modelling, validation as a graph problem</td><td>★★</td></tr>
+<tr><td>Animated textures / animated monsters</td><td>Time-based animation, frame tables</td><td>★★</td></tr>
+<tr><td>Sound (<a href="https://docs.rs/rodio">rodio</a>)</td><td>Events decoupled from the rules (queue of "sound events" returned by <code>update</code>)</td><td>★★</td></tr>
+<tr><td>Multiple weapons (shotgun with spread; pistol)</td><td>Data-driven design; a weapon table</td><td>★★</td></tr>
+<tr><td>Smarter enemies: path-finding with BFS around walls and through open doors</td><td>Graph search; reuse of the flood fill</td><td>★★★</td></tr>
+<tr><td>Projectile monsters (fireballs)</td><td>More entity kinds, collision, lifetime</td><td>★★★</td></tr>
+<tr><td>Save and load (<a href="https://serde.rs/">serde</a> + a text format)</td><td>Serialisation, versioning</td><td>★★★</td></tr>
+<tr><td>Variable-height floors and ceilings (stairs, platforms)</td><td>The bridge towards real Doom sectors: see lab 9</td><td>★★★★</td></tr>
+<tr><td>A level editor in the game window</td><td>Tooling, UI, round-tripping the ASCII format</td><td>★★★★</td></tr>
+</table>
+
+<div class="box check"><span class="tag">Final checkpoint for the whole series</span>
+<ul class="tasks">
+<li><label><input type="checkbox" data-id="f1"> E1M1 and E1M2 play from start to victory screen.</label></li>
+<li><label><input type="checkbox" data-id="f2"> You created E1M3 without help, and <code>--check</code> accepts it.</label></li>
+<li><label><input type="checkbox" data-id="f3"> <code>cargo test</code> passes (including your new tests).</label></li>
+<li><label><input type="checkbox" data-id="f4"> <code>--stats</code> works and found at least one real problem in a level of yours.</label></li>
+<li><label><input type="checkbox" data-id="f5"> You implemented one item from the extension menu on your own.</label></li>
+<li><label><input type="checkbox" data-id="f6"> You can explain, on a whiteboard and without notes: the camera plane, DDA, perspective height, floor casting, the z-buffer.</label></li>
+</ul>
+</div>
+
+<div class="box lesson"><span class="tag">Lesson for work</span>
+<b>Build the tools that tell you the truth about your work.</b> A stats flag on a level is the same instinct as a health endpoint, a linter, or a dashboard: cheap checks that catch problems before users do. And level design with <em>numbers</em> (damage per second, bullets per kill) is capacity planning in miniature: you can reason about whether something will hold up before you run it.
+</div>
+
+<nav class="bottom"><a href="lab07-doors-levels.html">← Lab 7</a><a href="lab09-real-doom.html">Lab 9: How real Doom works →</a></nav>
+</main>
+</body>
+</html>

@@ -1,0 +1,8 @@
+# Rust build output
+target/
+# NFS temporary files
+.nfs*
+# Editor leftovers
+*.swp
+*~
+*.bak.*

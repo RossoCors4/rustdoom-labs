@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lab 0 – Setup and the first window</title>
+<link rel="stylesheet" href="style.css">
+<script src="labs.js" defer></script>
+</head>
+<body>
+<nav class="top"><a href="index.html">Index</a><a href="lab01-loop-framebuffer.html">Lab 1 →</a></nav>
+<main>
+<h1>Lab 0 – Setup and the first window</h1>
+<p class="meta">Time: about 1 hour · New Rust: cargo, crates, <code>Result</code>/<code>expect</code>, <code>as</code> casts · New graphics idea: a screen is just an array</p>
+
+<div class="box goal"><span class="tag">Goal</span>
+Install Rust, create the project, open a 640×400 window (a 320×200 picture scaled ×2) and fill it with a colour gradient that you computed pixel by pixel.
+</div>
+
+<h2>Concepts</h2>
+<div class="box concept"><span class="tag">A screen is an array</span>
+Software rendering means: you own a block of memory, one number per pixel. You write colours into it, then ask the operating system to show it. Everything in this series, from textured walls to the HUD, is "compute a number, store it at <code>y * width + x</code>". Doom's original screen was 320×200 with 256 colours; we use 320×200 with 32-bit colours.
+</div>
+
+<p><b>Colour packing.</b> A <code>u32</code> holds one pixel as <code>0x00RRGGBB</code>: 8 bits each for red, green, blue. To build one from three bytes: <code>(r &lt;&lt; 16) | (g &lt;&lt; 8) | b</code>. To take one apart: <code>(c &gt;&gt; 16) &amp; 0xFF</code>. Make sure you can explain to yourself why that works (shifts move bits, masks keep only the low 8).</p>
+
+<p><b>Row-major indexing.</b> A 2D image stored in a 1D <code>Vec</code>: pixel (x, y) lives at <code>y * W + x</code>. Rows follow each other in memory. Getting this wrong is the single most common source of "my picture is sheared/diagonal" bugs.</p>
+
+<p><b>minifb.</b> A very small cross-platform library that opens a window and shows a <code>&amp;[u32]</code> buffer. It does nothing else: no drawing, no fonts, no sound. That is the point. Docs: <a href="https://docs.rs/minifb">docs.rs/minifb</a>; look at <code>Window::new</code>, <code>WindowOptions</code>, <code>Window::update_with_buffer</code> and <code>Window::is_key_down</code>.</p>
+
+<h2>Tasks</h2>
+
+<h3>0.1 Install Rust</h3>
+<p>Use <a href="https://rustup.rs">rustup</a>, the official installer. On Linux/macOS it is one command from that page; on Windows download <code>rustup-init.exe</code>. Afterwards open a <em>new</em> terminal and check:</p>
+<script type="text/plain" class="code" data-file="shell">
+rustc --version
+cargo --version
+</script>
+<div class="box docs"><span class="tag">Docs</span> <a href="https://doc.rust-lang.org/book/ch01-01-installation.html">The Book, ch. 1.1 Installation</a>. On Linux you need a C linker (<code>build-essential</code> on Debian/Ubuntu, <code>gcc</code> on Fedora).</div>
+
+<h3>0.2 Create the project</h3>
+<script type="text/plain" class="code" data-file="shell">
+cargo new rustdoom
+cd rustdoom
+git status        # cargo new already ran git init for you
+cargo run         # prints "Hello, world!" - the toolchain works
+</script>
+
+<h3>0.3 Add the dependency and a faster debug profile</h3>
+<p>Open <code>Cargo.toml</code> and edit it to look like this. Look up what <code>[dependencies]</code> and <code>[profile.dev]</code> mean in the <a href="https://doc.rust-lang.org/cargo/reference/manifest.html">manifest reference</a>.</p>
+<script type="text/plain" class="code" data-file="Cargo.toml">
+[package]
+name = "rustdoom"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+minifb = "0.27"
+
+# A software renderer in an unoptimised debug build can be 20x slower.
+# Optimising in dev mode keeps `cargo run` fast while debug info is still available.
+[profile.dev]
+opt-level = 3
+</script>
+<div class="box warn"><span class="tag">If the version does not exist or the API differs</span>
+Check <a href="https://crates.io/crates/minifb">crates.io/crates/minifb</a> for the current version. The labs use only <code>Window::new</code>, <code>limit_update_rate</code>, <code>update_with_buffer</code>, <code>is_open</code>, <code>is_key_down</code>, <code>is_key_pressed</code>, <code>set_title</code>. If one changed, the docs for the version you installed are authoritative.
+</div>
+<div class="box warn"><span class="tag">If the build or the window fails on Linux</span>
+minifb loads X11 or Wayland libraries. If the build complains about a missing library, install the matching <code>-dev</code> package (typically <code>libxkbcommon-dev</code>, <code>libwayland-dev</code>, <code>libx11-dev</code> on Debian/Ubuntu). Under WSL2 you need Windows 11 or a recent Windows 10 with WSLg. The <a href="https://github.com/emoon/rust_minifb">minifb README</a> lists current requirements.
+</div>
+
+<h3>0.4 Open a window and fill it with a gradient</h3>
+<p>Replace <code>src/main.rs</code> with a program that fulfils this specification (write it yourself):</p>
+<ul>
+<li>Constants <code>W: usize = 320</code> and <code>H: usize = 200</code>.</li>
+<li>A <code>Vec&lt;u32&gt;</code> buffer of <code>W * H</code> zeros.</li>
+<li>A window titled "RustDoom" of size W×H, with <code>scale: Scale::X2</code> in the <code>WindowOptions</code> (use struct update syntax <code>..WindowOptions::default()</code>).</li>
+<li>Limit the update rate to about 60 fps: <code>window.limit_update_rate(Some(Duration::from_micros(16_600)))</code>.</li>
+<li>Loop while the window is open and <kbd>Esc</kbd> is not pressed.</li>
+<li>Inside the loop, for every pixel (x, y): red = x scaled to 0..255, green = y scaled to 0..255, blue = 0x40. Pack into a <code>u32</code>.</li>
+<li>Call <code>window.update_with_buffer(&amp;buffer, W, H)</code> every frame.</li>
+</ul>
+
+<details><summary>Hint 1 – the structure</summary>
+<p>You need these imports: <code>use minifb::{Key, Scale, Window, WindowOptions};</code> and <code>use std::time::Duration;</code>. <code>Window::new</code> returns a <code>Result</code>; <code>.expect("message")</code> turns an error into a readable panic. Read <a href="https://doc.rust-lang.org/book/ch09-02-recoverable-errors-with-result.html">Book ch. 9.2</a> if <code>Result</code> is new to you.</p>
+</details>
+<details><summary>Hint 2 – the types</summary>
+<p><code>x</code> and <code>y</code> are <code>usize</code> (they index a Vec). The colour channels are built as <code>u32</code>. Convert with <code>as u32</code>. Compute <code>x * 255 / W</code> in <code>usize</code> first so you stay in integers, then cast.</p>
+</details>
+<details class="solution"><summary>Reference solution</summary>
+<script type="text/plain" class="code" data-file="src/main.rs">
+use minifb::{Key, Scale, Window, WindowOptions};
+use std::time::Duration;
+
+const W: usize = 320;
+const H: usize = 200;
+
+fn main() {
+    let mut buffer = vec![0u32; W * H];
+
+    let mut window = Window::new(
+        "RustDoom",
+        W,
+        H,
+        WindowOptions { scale: Scale::X2, ..WindowOptions::default() },
+    )
+    .expect("could not open a window");
+    window.limit_update_rate(Some(Duration::from_micros(16_600)));
+
+    while window.is_open() && !window.is_key_down(Key::Escape) {
+        for y in 0..H {
+            for x in 0..W {
+                let r = (x * 255 / W) as u32;
+                let g = (y * 255 / H) as u32;
+                buffer[y * W + x] = (r << 16) | (g << 8) | 0x40;
+            }
+        }
+        window.update_with_buffer(&buffer, W, H).expect("could not update the window");
+    }
+}
+</script>
+</details>
+
+<div class="box check"><span class="tag">Checkpoint</span>
+<ul class="tasks">
+<li><label><input type="checkbox" data-id="c1"> A window opens. Black at the top-left, green toward the bottom, red toward the right.</label></li>
+<li><label><input type="checkbox" data-id="c2"> <kbd>Esc</kbd> closes it, and <code>cargo run</code> exits cleanly.</label></li>
+<li><label><input type="checkbox" data-id="c3"> You can explain what <code>y * W + x</code> means and why it is not <code>x * H + y</code> here.</label></li>
+</ul>
+</div>
+
+<h2>Exercises</h2>
+<ol>
+<li><b>Break it on purpose.</b> Change the index to <code>x * H + y</code>. Predict the picture before you run it. Then restore it.</li>
+<li><b>Animate.</b> Add a <code>frame: u32</code> counter before the loop. Mix it into the blue channel (<code>(frame % 256)</code>) so the picture pulses.</li>
+<li><b>Measure.</b> Look at <a href="https://doc.rust-lang.org/std/time/struct.Instant.html"><code>std::time::Instant</code></a>. Print how many milliseconds one iteration takes (<code>eprintln!</code>). Then remove <code>limit_update_rate</code> and see how fast the loop runs. You now have a performance baseline.</li>
+<li><b>Look at the cost.</b> Change <code>[profile.dev] opt-level</code> to 0 and measure again. How much slower is it?</li>
+</ol>
+
+<div class="box lesson"><span class="tag">Lesson for work</span>
+Everything big is made of a small, boring core. The core here is "array in, window out". Getting a vertical slice running on day one (even if ugly) gives you a working base to extend and a baseline to measure against. Also: commit now. <code>git add -A &amp;&amp; git commit -m "lab 0" &amp;&amp; git tag lab0</code>.
+</div>
+
+<nav class="bottom"><a href="index.html">← Index</a><a href="lab01-loop-framebuffer.html">Lab 1: Game loop and framebuffer →</a></nav>
+</main>
+</body>
+</html>

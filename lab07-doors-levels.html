@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lab 7 – Doors, exit and multiple levels</title>
+<link rel="stylesheet" href="style.css">
+<script src="labs.js" defer></script>
+</head>
+<body>
+<nav class="top"><a href="index.html">Index</a><a href="lab06-combat.html">← Lab 6</a><a href="lab08-level-design.html">Lab 8 →</a></nav>
+<main>
+<h1>Lab 7 – Doors, exit and multiple levels</h1>
+<p class="meta">Time: 4–5 hours · New Rust: <code>VecDeque</code>, <code>read_dir</code> and <code>PathBuf</code>, const patterns, <code>cfg(test)</code> regression tests · New idea: animated state, level loading and validation, flood fill</p>
+
+<div class="box goal"><span class="tag">Goal</span>
+The complete game. Sliding doors you open with <kbd>E</kbd>. Touching the green portal ends the level and loads the next one. After the last level a victory screen. Levels are loaded from every <code>*.txt</code> file in <code>levels/</code>, in alphabetical order, and each is checked at load time for mistakes. <code>cargo run -- --check</code> validates all levels without opening a window.
+</div>
+
+<div class="box concept"><span class="tag">How this lab works</span>
+You have written most of this style of code now, so this lab describes <em>what</em> to build, and shows the key snippets that are hard to derive. The complete finished files are in <code>reference/src/</code> next to these pages; open them <em>after</em> you have your own version, and diff them with your files (<code>diff -u your.rs reference.rs</code>).
+</div>
+
+<h2>Concepts</h2>
+
+<h3>1. A door is a small animated state machine</h3>
+<p>Each door cell has <code>open</code> (0 = closed, 1 = fully open), a <code>target</code> (where it is heading) and a <code>timer</code>. Pressing <kbd>E</kbd> near it sets <code>target = 1</code> and <code>timer = 3</code>. Each frame, <code>open</code> moves toward <code>target</code> at 1.5 per second. Once fully open, the timer counts down and then sets <code>target = 0</code> to close again; if the player is standing in the doorway the timer is reset so it never crushes you.</p>
+<p>The door is <b>solid for movement</b> while <code>open &lt; 0.9</code>. It is <b>drawn as a sliding wall</b>: when a ray hits a door cell at wall position <code>u</code> (the same <code>u</code> as for textures), and <code>u &lt; open</code>, the ray <em>continues</em> past the door. The visible part of the door shrinks as <code>open</code> grows. A one-line change in the ray caster gives the entire visual effect.</p>
+
+<h3>2. Levels as a list</h3>
+<p><code>Game</code> now owns <code>levels: Vec&lt;Level&gt;</code> and an <code>index</code>. <code>start_level(i)</code> clones level <code>i</code> (the pristine copy stays untouched, so dying restores it), puts the player at the start and spawns entities. Touching the exit calls <code>next_level()</code>: either <code>start_level(index + 1)</code> or <code>Mode::Victory</code>. Player health and ammo carry over between levels, like in Doom (without pistol start).</p>
+
+<h3>3. Validate at the boundary: flood fill</h3>
+<p>Our renderer assumes the player can never leave a walled region. A hand-written level can easily have a hole in the wall or a missing character. Instead of crashing during play, check when loading. <b>Flood fill</b> (breadth-first search) from the player start: repeatedly visit the 4 neighbours of visited floor/door cells. If any visited cell has a neighbour that is outside the map or "void" (a space character in the file), the level leaks: report the exact position. The same algorithm answers "is everything reachable?" (exercise in lab 8). Read <a href="https://en.wikipedia.org/wiki/Flood_fill">Wikipedia: Flood fill</a> and <a href="https://doc.rust-lang.org/std/collections/struct.VecDeque.html"><code>VecDeque</code></a>.</p>
+
+<h3>4. Directory-driven content</h3>
+<p>Loading with <code>std::fs::read_dir</code>, filtering the <code>.txt</code> extension and sorting the paths gives you a "content pipeline" with zero configuration: adding a level means adding a file whose name sorts after the others (<code>e1m3.txt</code>). Doom's WAD works the same way: levels are named lumps (E1M1, E1M2, …) in a file.</p>
+
+<h2>Tasks</h2>
+
+<h3>7.1 Doors and validation in <code>level.rs</code></h3>
+<p>Make these changes:</p>
+<ul>
+<li>Constants <code>pub const DOOR: u8 = 9;</code> and <code>const VOID: u8 = 255;</code>.</li>
+<li>A <code>Door</code> struct (<code>open</code>, <code>target</code>, <code>timer</code>; derive <code>Clone, Copy, Default</code>) and a field <code>doors: Vec&lt;Door&gt;</code> in <code>Level</code> with one entry per cell.</li>
+<li><code>parse</code>: <code>D</code> → <code>DOOR</code>; a space → <code>VOID</code>; initialise <code>cells</code> to <code>VOID</code> (so short rows are no longer silently padded with wall: a short row now leaks, and validation will tell you); don't drop blank lines inside the map, only leading/trailing ones; error if the map has no exit <code>X</code>; call <code>validate()</code> before returning.</li>
+<li><code>validate(&amp;self) -&gt; Result&lt;(), String&gt;</code>: flood fill as described.</li>
+<li><code>door_open(x, y) -&gt; f32</code>, a changed <code>is_solid</code> (door cells are solid while <code>open &lt; 0.9</code>), <code>use_door(x, y)</code>, and <code>update_doors(dt, px, py)</code>.</li>
+</ul>
+<details class="solution"><summary>Reference snippets – parse (ends), validate, doors</summary>
+<script type="text/plain" class="code" data-file="src/level.rs (key parts)">
+// --- in parse(): keep blank lines inside the map, trim only the ends ---
+        let rows: Vec<Vec<char>> = text
+            .lines()
+            .filter(|l| !l.starts_with(';'))
+            .map(|l| l.trim_end().chars().collect())
+            .collect();
+        let first = rows.iter().position(|r| !r.is_empty()).ok_or(format!("{name}: level is empty"))?;
+        let last = rows.iter().rposition(|r| !r.is_empty()).unwrap();
+        let rows = &rows[first..=last];
+        // ...
+        let mut cells = vec![VOID; w * h];
+
+// --- new match arms ---
+                    'D' => DOOR,
+                    ' ' => VOID,
+
+// --- after the loops ---
+        let start = start.ok_or(format!("{name}: no player start 'P'"))?;
+        if !spawns.iter().any(|s| s.0 == Kind::Exit) {
+            return Err(format!("{name}: no exit 'X'"));
+        }
+        let level = Level { name: name.to_string(), w, h, cells, doors: vec![Door::default(); w * h], start, spawns };
+        level.validate()?;
+        Ok(level)
+
+// --- flood fill: if we can ever step off the map or into the void, the level has a leak ---
+    fn validate(&self) -> Result<(), String> {
+        let mut seen = vec![false; self.w * self.h];
+        let mut queue = VecDeque::new();
+        let (sx, sy) = (self.start.0 as usize, self.start.1 as usize);
+        seen[sy * self.w + sx] = true;
+        queue.push_back((sx, sy));
+        while let Some((x, y)) = queue.pop_front() {
+            for (dx, dy) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x as i32 + dx;
+                let ny = y as i32 + dy;
+                if nx < 0 || ny < 0 || nx >= self.w as i32 || ny >= self.h as i32 {
+                    return Err(format!("{}: level leaks off the map edge near column {x}, row {y}", self.name));
+                }
+                let i = ny as usize * self.w + nx as usize;
+                match self.cells[i] {
+                    VOID => {
+                        return Err(format!("{}: open floor touches empty space near column {x}, row {y}", self.name));
+                    }
+                    0 | DOOR if !seen[i] => {
+                        seen[i] = true;
+                        queue.push_back((nx as usize, ny as usize));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+// --- doors ---
+    pub fn door_open(&self, x: i32, y: i32) -> f32 {
+        if self.cell(x, y) == DOOR {
+            self.doors[y as usize * self.w + x as usize].open
+        } else {
+            0.0
+        }
+    }
+
+    pub fn is_solid(&self, x: i32, y: i32) -> bool {
+        match self.cell(x, y) {
+            0 => false,
+            DOOR => self.door_open(x, y) < 0.9,
+            _ => true,
+        }
+    }
+
+    pub fn use_door(&mut self, x: i32, y: i32) {
+        if self.cell(x, y) == DOOR {
+            let i = y as usize * self.w + x as usize;
+            self.doors[i].target = 1.0;
+            self.doors[i].timer = 3.0;
+        }
+    }
+
+    pub fn update_doors(&mut self, dt: f32, px: f32, py: f32) {
+        let (pcx, pcy) = (px.floor() as usize, py.floor() as usize);
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let i = y * self.w + x;
+                if self.cells[i] != DOOR {
+                    continue;
+                }
+                let d = &mut self.doors[i];
+                if d.open < d.target {
+                    d.open = (d.open + dt * 1.5).min(d.target);
+                } else if d.open > d.target {
+                    d.open = (d.open - dt * 1.5).max(d.target);
+                }
+                if d.open >= 1.0 {
+                    if x == pcx && y == pcy {
+                        d.timer = 3.0; // never close on the player
+                    } else {
+                        d.timer -= dt;
+                        if d.timer <= 0.0 {
+                            d.target = 0.0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+</script>
+</details>
+
+<h3>7.2 Renderer: let rays through open doors</h3>
+<ul>
+<li>Add <code>pub mx: i32, pub my: i32</code> to <code>Hit</code> (the map cell hit) and fill them in.</li>
+<li>In <code>cast_ray</code>, after computing <code>u</code>: <code>if c == DOOR &amp;&amp; u &lt; level.door_open(mx, my) { continue; }</code>.</li>
+<li>Add a <code>door</code> texture and a <code>DOOR =&gt; &amp;self.door</code> arm in <code>Textures::wall</code> (a yellow/grey hazard stripe is traditional).</li>
+</ul>
+<details class="solution"><summary>Reference snippets</summary>
+<script type="text/plain" class="code" data-file="render.rs / textures.rs">
+// render.rs: inside cast_ray, replacing the old "found a wall" block
+        let c = level.cell(mx, my);
+        if c == 0 {
+            continue;
+        }
+        let dist = if x_side { sdx - ddx } else { sdy - ddy };
+        let mut u = if x_side { oy + dist * dy } else { ox + dist * dx };
+        u -= u.floor();
+        // A sliding door lets the ray through where it has already slid open.
+        if c == DOOR && u < level.door_open(mx, my) {
+            continue;
+        }
+        return Some(Hit { dist, cell: c, x_side, u, mx, my });
+
+// textures.rs: new field `pub door: Texture` and its generator in Textures::new()
+            door: Texture::from_fn(|x, y| {
+                if x < 3 || x > 60 || y < 3 || y > 60 {
+                    rgb(40, 40, 40)
+                } else if ((x + y) / 8) % 2 == 0 {
+                    rgb(200, 160, 30)
+                } else {
+                    rgb(70, 70, 70)
+                }
+            }),
+
+// textures.rs: Textures::wall
+    pub fn wall(&self, cell: u8) -> &Texture {
+        match cell {
+            2 => &self.stone,
+            3 => &self.tech,
+            DOOR => &self.door,
+            _ => &self.brick,
+        }
+    }
+</script>
+<p>Import <code>crate::level::DOOR</code> in both files.</p>
+</details>
+
+<h3>7.3 Game: use key, exit and level list</h3>
+<p>Changes to <code>game.rs</code>:</p>
+<ol>
+<li><code>Input</code> gets <code>use_key: bool</code>.</li>
+<li><code>Mode</code> gets <code>Victory</code>.</li>
+<li>Replace <code>original: Level</code> by <code>levels: Vec&lt;Level&gt;</code> and <code>index: usize</code>. <code>Game::new(levels: Vec&lt;Level&gt;)</code>. Split <code>restart</code> into <code>start_level(i)</code> (index, clone of that level, player position and angle, entities), <code>restart_level()</code> (new <code>Player</code>, same level, mode <code>Playing</code>) and <code>restart_game()</code> (new <code>Player</code>, level 0), plus <code>next_level()</code>.</li>
+<li>In <code>update</code>: call <code>self.level.update_doors(dt, self.player.x, self.player.y)</code> after the player update; in the dead/victory early-return, handle <code>restart_level()</code> and <code>restart_game()</code> respectively.</li>
+<li>In <code>player_update</code>, if <code>input.use_key</code>: cast a ray ahead; if it hits a <code>DOOR</code> closer than 1.5, call <code>self.level.use_door(hit.mx, hit.my)</code>.</li>
+<li>In <code>pickups_update</code>: <code>Kind::Exit if d2 &lt; 0.36 =&gt; { finished = true; true }</code> and, after the <code>retain</code>, <code>if finished { self.next_level(); }</code>.</li>
+<li><code>title()</code>: "YOU WIN - press R to play again" for <code>Victory</code>. In <code>hud.rs</code>, add a green tint for <code>Victory</code>.</li>
+</ol>
+<details class="solution"><summary>Reference snippets – level flow</summary>
+<script type="text/plain" class="code" data-file="src/game.rs (key parts)">
+pub struct Game {
+    levels: Vec<Level>,
+    index: usize,
+    pub level: Level,
+    pub player: Player,
+    pub entities: Vec<Entity>,
+    pub mode: Mode,
+    fire_cooldown: f32,
+    pub muzzle: f32,
+    pub hurt: f32,
+    rng: Rng,
+}
+
+impl Game {
+    pub fn new(levels: Vec<Level>) -> Game {
+        let mut g = Game {
+            level: levels[0].clone(),
+            levels,
+            index: 0,
+            player: Player::new(),
+            entities: Vec::new(),
+            mode: Mode::Playing,
+            fire_cooldown: 0.0,
+            muzzle: 0.0,
+            hurt: 0.0,
+            rng: Rng(0x2545_F491),
+        };
+        g.start_level(0);
+        g
+    }
+
+    fn start_level(&mut self, i: usize) {
+        self.index = i;
+        self.level = self.levels[i].clone();
+        self.player.x = self.level.start.0;
+        self.player.y = self.level.start.1;
+        self.player.angle = 0.0;
+        self.entities = self.level.spawns.iter().map(|&(k, x, y)| Entity::new(k, x, y)).collect();
+    }
+
+    fn restart_level(&mut self) {
+        self.player = Player::new();
+        self.start_level(self.index);
+        self.mode = Mode::Playing;
+    }
+
+    fn restart_game(&mut self) {
+        self.player = Player::new();
+        self.start_level(0);
+        self.mode = Mode::Playing;
+    }
+
+    fn next_level(&mut self) {
+        if self.index + 1 < self.levels.len() {
+            self.start_level(self.index + 1);
+        } else {
+            self.mode = Mode::Victory;
+        }
+    }
+
+    // in update():
+        match self.mode {
+            Mode::Dead => {
+                if input.restart {
+                    self.restart_level();
+                }
+                return;
+            }
+            Mode::Victory => {
+                if input.restart {
+                    self.restart_game();
+                }
+                return;
+            }
+            Mode::Playing => {}
+        }
+
+    // in player_update(), after movement:
+        if input.use_key {
+            if let Some(hit) = cast_ray(&self.level, p.x, p.y, dx, dy) {
+                if hit.cell == DOOR && hit.dist < 1.5 {
+                    self.level.use_door(hit.mx, hit.my);
+                }
+            }
+        }
+
+    // pickups_update():
+        let p = &mut self.player;
+        let mut finished = false;
+        self.entities.retain(|e| {
+            let d2 = (e.x - p.x).powi(2) + (e.y - p.y).powi(2);
+            match e.kind {
+                Kind::Health if d2 < 0.36 && p.health < 100 => {
+                    p.health = (p.health + 25).min(100);
+                    false
+                }
+                Kind::Ammo if d2 < 0.36 => {
+                    p.ammo += 10;
+                    false
+                }
+                Kind::Exit if d2 < 0.36 => {
+                    finished = true;
+                    true
+                }
+                _ => true,
+            }
+        });
+        if finished {
+            self.next_level();
+        }
+</script>
+<p>Remember <code>use crate::level::{Level, DOOR};</code> in <code>game.rs</code>.</p>
+</details>
+
+<h3>7.4 <code>main.rs</code>: load all levels and add <code>--check</code></h3>
+<p>Write <code>fn load_levels(dir: &amp;str) -&gt; Result&lt;Vec&lt;Level&gt;, String&gt;</code> that reads the directory, keeps files with extension <code>txt</code>, sorts the paths, parses each (using the file stem as the level name) and returns the first error it meets, with the file name in the message. In <code>main</code>: on error print <code>level error: …</code> and exit with status 1; if the arguments contain <code>--check</code>, print one "OK" line per level and return without opening a window. <code>read_input</code> gets <code>use_key: w.is_key_pressed(Key::E, KeyRepeat::No)</code>.</p>
+<div class="box docs"><span class="tag">Docs</span>
+<a href="https://doc.rust-lang.org/std/fs/fn.read_dir.html"><code>fs::read_dir</code></a> ·
+<a href="https://doc.rust-lang.org/std/path/struct.Path.html#method.extension"><code>Path::extension</code></a> ·
+<a href="https://doc.rust-lang.org/std/path/struct.Path.html#method.file_stem"><code>Path::file_stem</code></a> ·
+<a href="https://doc.rust-lang.org/std/result/enum.Result.html#method.map_err"><code>Result::map_err</code></a> ·
+<a href="https://doc.rust-lang.org/std/env/fn.args.html"><code>env::args</code></a>
+</div>
+<details class="solution"><summary>Reference solution – load_levels and the start of main</summary>
+<script type="text/plain" class="code" data-file="src/main.rs (key parts)">
+/// Load every `*.txt` file in `dir`, in alphabetical order. e1m1.txt comes before e1m2.txt.
+fn load_levels(dir: &str) -> Result<Vec<Level>, String> {
+    let mut paths: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot read directory '{dir}': {e} (run the game from the project folder)"))?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|p| p.extension().map_or(false, |ext| ext == "txt"))
+        .collect();
+    paths.sort();
+    if paths.is_empty() {
+        return Err(format!("no .txt level files found in '{dir}'"));
+    }
+    let mut levels = Vec::new();
+    for path in paths {
+        let name = path.file_stem().unwrap().to_string_lossy().to_string();
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        levels.push(Level::parse(&name, &text)?);
+    }
+    Ok(levels)
+}
+
+fn main() {
+    let levels = match load_levels("levels") {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("level error: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    // `cargo run -- --check` validates all levels without opening a window.
+    if std::env::args().any(|a| a == "--check") {
+        for l in &levels {
+            println!("OK  {:<12} {}x{}  {} things", l.name, l.w, l.h, l.spawns.len());
+        }
+        return;
+    }
+    // ... window setup as before, then: let mut game = Game::new(levels);
+</script>
+</details>
+
+<h3>7.5 The two levels</h3>
+<p>Delete or move <code>levels/arena.txt</code> and <code>levels/test.txt</code>, then create these two files. (Lab 8 teaches you to design your own; these are your baseline.) Legend: <code>#</code> brick, <code>%</code> stone, <code>=</code> tech, <code>D</code> door, <code>.</code> floor, <code>P</code> start, <code>E</code> enemy, <code>h</code> health, <code>a</code> ammo, <code>X</code> exit.</p>
+<script type="text/plain" class="code" data-file="levels/e1m1.txt">
+; E1M1 - Hangar
+; Legend:  # brick   % stone   = tech wall   D door   . floor   (space) = void, must never be reachable
+;          P player start   E enemy   h health   a ammo   X exit
+########################
+#P.....#..............E#
+#......#...h...........#
+#......D...............#
+##############D#########
+#......................#
+#..%%......E.....%%....#
+#..%%.................a#
+#......E...............#
+#.....................X#
+########################
+</script>
+<script type="text/plain" class="code" data-file="levels/e1m2.txt">
+; E1M2 - Reactor
+====================
+=P.......=.........=
+=........=....E....=
+=...%%...D.........=
+=...%%...=.....%%..=
+=........=.....%%..=
+====D=========D=====
+=..................=
+=.h...%%......%%...=
+=.E...%%...E..%%..E=
+=..................=
+=.a..%%......%%...X=
+=..................=
+====================
+</script>
+<p>Run <code>cargo run -- --check</code>. You should see two "OK" lines. Then break a level on purpose (replace a wall character with a space, delete the <code>P</code>, type a <code>?</code>) and read the error messages. Are they clear enough to fix the problem without opening the file in a debugger?</p>
+
+<h3>7.6 Tests, and a regression to fix</h3>
+<p>Run <code>cargo test</code> now. Your tests from lab 3 (<code>render.rs</code>) and lab 6 (<code>game.rs</code>) probably <b>fail</b> with "no exit 'X'". That is a <em>regression</em>: you tightened the rules for a valid level and your old test data no longer qualifies. Fix the test maps by adding an <code>X</code>: for example <code>"######\n#P..X#\n######"</code> in the ray tests. Add the tests below to <code>level.rs</code>. For <code>game.rs</code> the helper becomes <code>Game::new(vec![Level::parse("t", map).unwrap()])</code>.</p>
+<script type="text/plain" class="code" data-file="src/level.rs (tests)">
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_level_parses() {
+        let l = Level::parse("t", "#####\n#P.X#\n#####").unwrap();
+        assert_eq!((l.w, l.h), (5, 3));
+        assert_eq!(l.start, (1.5, 1.5));
+    }
+
+    #[test]
+    fn leak_is_rejected() {
+        let e = Level::parse("t", "#####\n#P.X.\n#####").err().unwrap();
+        assert!(e.contains("leaks"), "{e}");
+    }
+
+    #[test]
+    fn missing_player_is_rejected() {
+        let e = Level::parse("t", "#####\n#..X#\n#####").err().unwrap();
+        assert!(e.contains("no player"), "{e}");
+    }
+
+    #[test]
+    fn unknown_character_is_rejected() {
+        let e = Level::parse("t", "#####\n#P?X#\n#####").err().unwrap();
+        assert!(e.contains("unknown character"), "{e}");
+    }
+
+    #[test]
+    fn walls_block_movement_but_allow_sliding() {
+        let l = Level::parse("t", "#####\n#P.X#\n#####").unwrap();
+        // moving diagonally into the north wall: x may change, y must not
+        let (x, y) = l.try_move(1.5, 1.5, 0.2, -0.9, 0.25);
+        assert!(x > 1.5 && (y - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn doors_open_and_close_again() {
+        let mut l = Level::parse("t", "#####\n#PDX#\n#####").unwrap();
+        assert!(l.is_solid(2, 1));
+        l.use_door(2, 1);
+        l.update_doors(1.0, 1.5, 1.5);
+        assert!(!l.is_solid(2, 1));
+        l.update_doors(2.5, 1.5, 1.5); // the timer runs out: the door starts closing
+        l.update_doors(1.0, 1.5, 1.5);
+        assert!(l.is_solid(2, 1));
+    }
+}
+</script>
+<p>Write one more test of your own: a ray cast through an open door continues to the wall behind it (build a level with a door, open it with <code>use_door</code> + <code>update_doors</code>, then <code>cast_ray</code> through it). Work out the expected distance by hand first.</p>
+
+<div class="box check"><span class="tag">Checkpoint</span>
+<ul class="tasks">
+<li><label><input type="checkbox" data-id="c1"> <code>cargo test</code> passes; <code>cargo run -- --check</code> prints OK for both levels.</label></li>
+<li><label><input type="checkbox" data-id="c2"> Facing a door and pressing <kbd>E</kbd> slides it open from the side, you can walk through, and it closes again after a few seconds. It never closes while you stand in it.</label></li>
+<li><label><input type="checkbox" data-id="c3"> From a distance of more than 1.5 cells, <kbd>E</kbd> does nothing.</label></li>
+<li><label><input type="checkbox" data-id="c4"> Reaching the exit portal in E1M1 starts E1M2, with your health and ammo kept. Reaching the exit in E1M2 shows the green victory tint; <kbd>R</kbd> starts over.</label></li>
+<li><label><input type="checkbox" data-id="c5"> Dying in E1M2 and pressing <kbd>R</kbd> restarts E1M2 (not E1M1) with fresh monsters.</label></li>
+<li><label><input type="checkbox" data-id="c6"> You can play both levels from start to finish. 🎉 This is the game.</label></li>
+</ul>
+</div>
+
+<div class="box warn"><span class="tag">Common bugs</span>
+<ul>
+<li><b>Door is invisible/solid-looking after opening:</b> you let rays through only if <code>u &lt; open</code>; make sure it's <code>door_open(mx, my)</code> (cell coordinates of the hit) and not of the player's cell.</li>
+<li><b>You get stuck in the open door frame:</b> <code>is_solid</code> threshold; the movement test uses the door as solid until <code>open ≥ 0.9</code>.</li>
+<li><b>Monsters and doors:</b> monsters cannot open doors, so a monster behind a closed door stays idle. That is a design feature to use, not a bug (see lab 8).</li>
+<li><b><code>cargo run</code> says "cannot read directory 'levels'":</b> you must run it from the project root, because the path is relative.</li>
+<li><b>The level order is wrong:</b> files sort alphabetically; <code>e1m10.txt</code> sorts before <code>e1m2.txt</code>! Use zero-padded numbers (<code>e1m02</code>) once you pass nine levels.</li>
+</ul>
+</div>
+
+<h2>Exercises</h2>
+<ol>
+<li><b>Colour-coded keys.</b> Add key pickups and locked doors. Sketch the data model first: do keys live in <code>Player</code>, <code>Game</code> or <code>Level</code>? How are locked doors written in the ASCII format, and what does the validator say about a locked door that blocks the only route to its own key? (This last question is a genuinely interesting graph problem.)</li>
+<li><b>Door sounds</b> via the <a href="https://docs.rs/rodio">rodio</a> crate: where in the code do you trigger them? Which code must <em>not</em> know about audio?</li>
+<li><b>Secret doors.</b> Doom has hidden walls that slide when you press them. Use a different character (<code>S</code>) that renders as a normal wall but opens like a door.</li>
+<li><b>Enemies that open doors.</b> What must change in <code>try_move</code>, in the enemy AI and in the door timer?</li>
+<li><b>Level transition screen.</b> Show "LEVEL COMPLETE" with kills/items statistics (Doom's intermission screen). You need to count at level start and compare at the end.</li>
+</ol>
+
+<div class="box lesson"><span class="tag">Lesson for work</span>
+<b>Validate data when it enters, with messages written for the human who must fix it.</b> The flood fill costs a few milliseconds when the level loads and removes an entire class of bugs. Production systems benefit from the same: schema validation, config linting, a <code>--check</code> or <code>--dry-run</code> flag. A second lesson: <b>tests encode the rules at the time you wrote them</b>. When rules tighten, old tests break; seeing them fail is the system working. A third: <b>make the common extension path trivial</b>: "add a file" is the lowest friction you can offer.
+</div>
+
+<nav class="bottom"><a href="lab06-combat.html">← Lab 6</a><a href="lab08-level-design.html">Lab 8: Designing your own levels →</a></nav>
+</main>
+</body>
+</html>

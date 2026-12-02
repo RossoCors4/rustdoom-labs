@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Appendix – troubleshooting, maths, Rust map</title>
+<link rel="stylesheet" href="style.css">
+<script src="labs.js" defer></script>
+</head>
+<body>
+<nav class="top"><a href="index.html">Index</a><a href="lab00-setup.html">Lab 0</a></nav>
+<main>
+<h1>Appendix</h1>
+<p class="meta">Reference material for when you are stuck. Search this page with <kbd>Ctrl</kbd>+<kbd>F</kbd>.</p>
+
+<h2 id="errors">A. Reading Rust compiler errors</h2>
+<p>A message has a code (<code>E0502</code>), a headline, one or more <b>labelled source spans</b> (arrows pointing at code with short notes), and often a <code>help:</code> suggestion. Work like this:</p>
+<ol>
+<li>Fix the <b>first</b> error. Re-run <code>cargo check</code> (faster than a full build). Later errors are frequently consequences.</li>
+<li>Read each arrow label. "first borrow occurs here", "later used here": the compiler tells you the two places that conflict.</li>
+<li>If the explanation isn't enough: <code>rustc --explain E0502</code>, or <a href="https://doc.rust-lang.org/error_codes/">doc.rust-lang.org/error_codes</a>.</li>
+<li>Do not "fix" borrow errors by sprinkling <code>.clone()</code> until it compiles. Ask first: who really should own this? Cloning a small <code>Copy</code> value is fine; cloning a <code>Level</code> every frame is not.</li>
+</ol>
+
+<table>
+<tr><th>You see</th><th>It usually means</th><th>Typical fix</th></tr>
+<tr><td><code>E0308 mismatched types: expected usize, found i32</code></td><td>Mixing integer types. Rust never converts silently.</td><td>Decide which type each variable should have (indices: <code>usize</code>; screen coordinates that may be negative: <code>i32</code>), cast at the boundary with <code>as</code>.</td></tr>
+<tr><td><code>E0502 cannot borrow as mutable because it is also borrowed as immutable</code></td><td>You hold a reference into something while changing it.</td><td>Copy out the values you need first (<code>let (x, y) = (e.x, e.y);</code>), shorten the borrow's lifetime, or use field-level access instead of a method call on <code>self</code>.</td></tr>
+<tr><td><code>E0499 cannot borrow as mutable more than once</code></td><td>Two <code>&amp;mut</code> to the same thing alive at once.</td><td>Same as above. In loops over <code>self.entities.iter_mut()</code> don't call <code>self.method()</code>.</td></tr>
+<tr><td><code>E0382 borrow of moved value</code></td><td>You used a value after passing it by value.</td><td>Pass a reference (<code>&amp;x</code>), or <code>clone()</code> if a copy is intended, or reorder.</td></tr>
+<tr><td><code>E0425 cannot find value</code> / <code>E0433 failed to resolve</code></td><td>Typo, missing <code>use</code>, or missing <code>mod x;</code> in <code>main.rs</code>.</td><td>Add the <code>mod</code> declaration. Modules are not discovered automatically.</td></tr>
+<tr><td><code>E0599 no method named … found</code></td><td>Wrong type, or a trait is not in scope, or the method is private/does not exist.</td><td>Check the type with the hover text in your editor or <code>let () = x;</code> trick; read the type's docs.</td></tr>
+<tr><td><code>E0384 cannot assign twice to immutable variable</code></td><td>Missing <code>mut</code>.</td><td><code>let mut</code>.</td></tr>
+<tr><td><code>E0282 type annotations needed</code></td><td>Rust cannot infer a type (often from <code>collect()</code> or <code>Vec::new()</code>).</td><td>Annotate: <code>let v: Vec&lt;u32&gt; = …</code> or <code>collect::&lt;Vec&lt;_&gt;&gt;()</code>.</td></tr>
+<tr><td><code>E0106 missing lifetime specifier</code></td><td>A function returns a reference and has several reference parameters.</td><td>Name the lifetime: <code>fn f&lt;'a&gt;(a: &amp;'a A, b: &amp;B) -&gt; &amp;'a C</code>.</td></tr>
+<tr><td><code>E0004 non-exhaustive patterns</code></td><td>A <code>match</code> is missing a case. (For example after you added <code>Mode::Victory</code>.)</td><td>Add the arm. This error is a feature: it lists every place you must handle the new case.</td></tr>
+<tr><td>warning: unused …/dead code</td><td>Not an error.</td><td>Read them anyway before committing; they often point at forgotten wiring (a function you wrote but never called).</td></tr>
+</table>
+
+<h3>Runtime panics</h3>
+<table>
+<tr><th>Message</th><th>Cause</th></tr>
+<tr><td><code>index out of bounds: the len is 64000 but the index is …</code></td><td>Pixel or cell index outside the array. Run with <code>RUST_BACKTRACE=1 cargo run</code> to see the call stack. Usually a missing clip or a negative number cast to <code>usize</code>.</td></tr>
+<tr><td><code>attempt to multiply/add with overflow</code></td><td>Integer overflow in debug builds. For hashing use <code>wrapping_mul</code>/<code>wrapping_add</code>. If it's a counter, use a bigger type.</td></tr>
+<tr><td><code>attempt to subtract with overflow</code> on <code>usize</code></td><td><code>a - b</code> where b &gt; a. Compare first, or use <code>saturating_sub</code>, or compute in <code>i32</code>.</td></tr>
+<tr><td><code>called `Option::unwrap()` on a `None` value</code></td><td>E.g. <code>partial_cmp(...).unwrap()</code> on NaN: a NaN somewhere upstream (division by zero, <code>sqrt</code> of a negative). Find the first NaN with <code>dbg!</code> or <code>assert!(x.is_finite())</code>.</td></tr>
+<tr><td><code>thread 'main' panicked … could not open a window</code></td><td>See the display troubleshooting below.</td></tr>
+</table>
+
+<h2>B. Display, build and performance problems</h2>
+<ul>
+<li><b>Build fails on a missing system library (Linux).</b> Install the <code>-dev</code> package named in the message, usually <code>libxkbcommon-dev</code>, <code>libwayland-dev</code>, <code>libx11-dev</code>. On Fedora, <code>libxkbcommon-devel</code>, <code>wayland-devel</code>.</li>
+<li><b>Window does not open on WSL.</b> You need WSLg (Windows 11, or a recent Windows 10 with WSL 2). Check <code>echo $DISPLAY</code> and <code>echo $WAYLAND_DISPLAY</code> are set. Try <code>WAYLAND_DISPLAY= cargo run</code> to force X11 or the reverse.</li>
+<li><b>Window opens but is black.</b> You are probably not writing into the buffer you pass to <code>update_with_buffer</code>, or the buffer's length isn't W×H (<code>update_with_buffer</code> returns an error you should <code>expect</code>/<code>unwrap</code> so you see it).</li>
+<li><b>Colours are swapped (blue where red should be).</b> Byte-order assumption. minifb wants <code>0x00RRGGBB</code>.</li>
+<li><b>The game is slow.</b> (1) You are running a debug build without <code>opt-level</code>: check <code>[profile.dev]</code>, or run <code>cargo run --release</code>. (2) You call <code>set()</code> per pixel in a hot loop: write into <code>fb.pixels</code> directly there. (3) You allocate in the frame loop (<code>Vec::new()</code> per frame). Measure before and after each change (Lab 0, exercise 3).</li>
+<li><b>Keys stuck or not registering.</b> <code>is_key_down</code> is "held", <code>is_key_pressed</code> is "went down this frame". Use the second for toggles (Tab, E, R).</li>
+<li><b>minifb API names differ from the labs.</b> The docs for your installed version are at <code>cargo doc --open</code> and at <a href="https://docs.rs/minifb">docs.rs/minifb</a>.</li>
+</ul>
+
+<h2>C. Debugging recipes for a renderer</h2>
+<ol>
+<li><b>Show the data as an image.</b> Draw the z-buffer as grey levels, the texture coordinate <code>u</code> as colour, the map cell index as colour. A wrong picture is very informative.</li>
+<li><b>Freeze the camera.</b> Hard-code the player at a position and angle where the bug is visible, then change only the code.</li>
+<li><b>Binary-search the pipeline.</b> Is the ray right (draw it on the top-down view)? the distance (print it)? the height (draw a line at the expected top)? the texture column (colour by <code>tx</code>)?</li>
+<li><b>Extreme values.</b> Angle 0, π/2, π; position exactly on a cell border; a ray exactly horizontal. The bugs live there.</li>
+<li><b>Unit-test the maths</b>, not the picture.</li>
+</ol>
+
+<h2>D. Maths cheat-sheet</h2>
+<table>
+<tr><th>Concept</th><th>Formula</th><th>Used for</th></tr>
+<tr><td>Direction from angle</td><td>(cos θ, sin θ)</td><td>Facing vector, movement</td></tr>
+<tr><td>Perpendicular (rotate +90°, y down: turns right)</td><td>(x, y) → (−y, x)</td><td>Strafe direction, camera plane</td></tr>
+<tr><td>Dot product</td><td>a·b = a.x·b.x + a.y·b.y = |a||b| cos(angle)</td><td>Projecting a vector on a direction (depth, lateral); "is it in front of me?"</td></tr>
+<tr><td>Length</td><td>√(x² + y²)</td><td>Distances, normalising</td></tr>
+<tr><td>Normalise</td><td>v / |v|</td><td>Unit direction</td></tr>
+<tr><td>Cross product (2D)</td><td>a.x·b.y − a.y·b.x</td><td>Which side of a line a point is on (BSP, lab 9)</td></tr>
+<tr><td>Linear interpolation</td><td>a + (b − a)·t</td><td>Blending, animation, tint</td></tr>
+<tr><td>Perspective</td><td>screen size = scale / distance</td><td>Wall and sprite height</td></tr>
+<tr><td>Degrees ↔ radians</td><td>rad = deg · π / 180</td><td>Rust's trig works in radians</td></tr>
+</table>
+
+<h2>E. Which Rust concepts appear where</h2>
+<table>
+<tr><th>Lab</th><th>Rust concepts</th><th>Where to read</th></tr>
+<tr><td>0</td><td>cargo, dependencies, <code>Result</code>/<code>expect</code>, <code>as</code> casts, <code>let mut</code></td><td>Book 1, 3, 9.2</td></tr>
+<tr><td>1</td><td>modules, structs, <code>impl</code>, <code>&amp;mut self</code>, integer types</td><td>Book 5, 7</td></tr>
+<tr><td>2</td><td><code>match</code>, <code>Option</code>, <code>Result&lt;_, String&gt;</code>, <code>?</code>, closures, unit tests</td><td>Book 6, 9, 11, 13.1</td></tr>
+<tr><td>3</td><td>tuples, <code>if let</code>, early <code>return</code>, floating point edge cases</td><td>Book 3.2, 6.3</td></tr>
+<tr><td>4</td><td><code>impl Fn</code> parameters, <code>const</code>, bit operations, lifetime elision</td><td>Book 13, 10.3</td></tr>
+<tr><td>5</td><td>enums, derive, sorting, explicit lifetimes</td><td>Book 6, 10.3, appendix C</td></tr>
+<tr><td>6</td><td>borrowing in depth, <code>retain</code>, <code>Default</code>, field-level borrows</td><td>Book 4, 8.2, 13.2</td></tr>
+<tr><td>7</td><td><code>VecDeque</code>, filesystem and paths, error propagation, const patterns</td><td>Book 8, 9, 12; std::fs, std::path</td></tr>
+<tr><td>8</td><td>refactoring under tests, <code>Option::get_or_insert</code></td><td>Book 11</td></tr>
+<tr><td>9</td><td>byte parsing, <code>TryInto</code>, operator traits, newtypes, binary targets</td><td>std::convert, std::ops, Cargo book targets</td></tr>
+</table>
+
+<h2>F. Habits that keep you out of trouble</h2>
+<ul>
+<li><code>cargo check</code> while editing (fast); <code>cargo test</code> before each commit; <code>cargo clippy</code> now and then (a linter that teaches idiomatic Rust: <code>rustup component add clippy</code>); <code>cargo fmt</code> to format.</li>
+<li>One lab, one commit, one tag: <code>git tag lab4</code>.</li>
+<li>If a change makes everything worse: <code>git stash</code> or <code>git diff</code>, don't guess.</li>
+<li>Write the expected value on paper <em>before</em> printing the actual value.</li>
+<li>Take breaks. Many of the hardest bugs in this series (a mirrored plane, a wrong sign) are found in the first minute after returning from a walk.</li>
+</ul>
+
+<h2>G. Glossary</h2>
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>Framebuffer</td><td>The array of pixels that is shown on screen.</td></tr>
+<tr><td>dt (delta time)</td><td>Seconds since the previous frame.</td></tr>
+<tr><td>DDA</td><td>Digital differential analyser: stepping along a line cell by cell using incremental distance tracking.</td></tr>
+<tr><td>Camera plane</td><td>The line segment perpendicular to the view direction that represents the screen in the top-down map.</td></tr>
+<tr><td>Perpendicular distance</td><td>Distance measured along the view direction; avoids fisheye distortion.</td></tr>
+<tr><td>Texel</td><td>A pixel of a texture.</td></tr>
+<tr><td>Billboard / sprite</td><td>A flat image always facing the camera.</td></tr>
+<tr><td>z-buffer</td><td>Per-pixel (or per-column) record of the nearest depth drawn so far.</td></tr>
+<tr><td>Painter's algorithm</td><td>Draw far things first and nearer things over them.</td></tr>
+<tr><td>Hitscan</td><td>A weapon whose shot arrives instantly along a line.</td></tr>
+<tr><td>Flood fill</td><td>Visiting all cells connected to a start cell (BFS or DFS).</td></tr>
+<tr><td>Linedef / sector / sidedef</td><td>Doom's wall segment / area with floor and ceiling heights / one face of a wall segment.</td></tr>
+<tr><td>BSP</td><td>Binary space partition: a tree that splits space by lines; yields front-to-back order for any viewpoint.</td></tr>
+<tr><td>WAD</td><td>"Where's All the Data": Doom's container format.</td></tr>
+<tr><td>Fixed-point</td><td>Representing fractions as scaled integers.</td></tr>
+<tr><td>Tic</td><td>One fixed simulation step in Doom (1/35 s).</td></tr>
+</table>
+
+<nav class="bottom"><a href="index.html">← Index</a><a href="lab00-setup.html">Lab 0 →</a></nav>
+</main>
+</body>
+</html>

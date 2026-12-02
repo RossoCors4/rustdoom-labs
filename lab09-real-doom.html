@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lab 9 – How real Doom works</title>
+<link rel="stylesheet" href="style.css">
+<script src="labs.js" defer></script>
+</head>
+<body>
+<nav class="top"><a href="index.html">Index</a><a href="lab08-level-design.html">← Lab 8</a><a href="appendix.html">Appendix</a></nav>
+<main>
+<h1>Lab 9 – How real Doom works</h1>
+<p class="meta">Time: 6–10 hours across several sittings · New Rust: byte parsing, <code>i16::from_le_bytes</code>, <code>TryInto</code>, newtypes with operator methods · New idea: sectors, BSP trees, fixed-point maths, determinism</p>
+
+<div class="box goal"><span class="tag">Goal</span>
+Understand what the real Doom engine does that your engine does not, why it did it, and which of those ideas matter in everyday engineering. Then build three small, independent projects to cement it: a <b>WAD reader that draws a real Doom level</b> with your own <code>fb</code> module, a <b>16.16 fixed-point</b> number type, and a <b>deterministic replay system</b> (Doom's "demos") on top of your game.
+</div>
+
+<h2>1. What your engine is, and what Doom is</h2>
+<p>You built a <em>grid raycaster</em>: the technique of <em>Wolfenstein 3D</em> (1992). <em>Doom</em> (1993) replaced it. The table shows the differences that matter:</p>
+<table>
+<tr><th></th><th>Your engine</th><th>Doom</th></tr>
+<tr><td>World</td><td>Grid of cells, all walls axis-aligned, all the same height</td><td>2D <b>line segments</b> (linedefs) at any angle, grouped into <b>sectors</b> (areas with their own floor height, ceiling height and light level). Stairs, lifts, windows, outdoor skies.</td></tr>
+<tr><td>Finding what's visible</td><td>One ray per screen column, DDA through the grid</td><td>A precomputed <b>BSP tree</b> (binary space partition) is walked front-to-back for the player's position. Walls are projected to columns directly; no rays.</td></tr>
+<tr><td>Hidden surface removal</td><td>z-buffer per column for sprites; walls are naturally nearest-first</td><td>Front-to-back traversal plus a list of "already solid" screen columns means every column is drawn once. Floors and ceilings are collected as <b>visplanes</b> and drawn as spans.</td></tr>
+<tr><td>Numbers</td><td><code>f32</code></td><td><b>Fixed-point</b> integers (16.16) and lookup tables for sine/tangent: no floating point at all.</td></tr>
+<tr><td>Time</td><td>Variable <code>dt</code></td><td><b>Fixed 35 Hz</b> "tic". Rendering is separate, and the simulation is deterministic.</td></tr>
+<tr><td>Game objects</td><td><code>Vec&lt;Entity&gt;</code> with a <code>Kind</code></td><td>A linked list of "thinkers" (each with an action function); mobjs defined by tables of states (sprite frame, duration, next state, action).</td></tr>
+<tr><td>Collision/queries</td><td>Grid lookups</td><td>A <b>blockmap</b> (a grid of lists of nearby linedefs) and a <b>reject table</b> (precomputed "can sector A ever see sector B?" to skip line-of-sight tests).</td></tr>
+<tr><td>Content</td><td>Text files in a folder</td><td>One <b>WAD</b> file: a directory of named binary "lumps" (levels, textures, sounds, music). Mods are extra WADs that replace lumps.</td></tr>
+</table>
+
+<h2>2. The WAD format</h2>
+<p>A WAD is a tiny filesystem. Little-endian throughout.</p>
+<table>
+<tr><th>Part</th><th>Layout</th></tr>
+<tr><td>Header (12 bytes)</td><td>4 bytes ASCII <code>IWAD</code> (official) or <code>PWAD</code> (patch) · <code>i32</code> number of lumps · <code>i32</code> offset of the directory</td></tr>
+<tr><td>Directory entry (16 bytes each)</td><td><code>i32</code> offset of the lump data · <code>i32</code> size · 8 bytes name, zero-padded</td></tr>
+<tr><td>A level</td><td>An empty marker lump named <code>E1M1</code> (Doom 1; Doom II and Freedoom phase 2 use <code>MAP01</code>) followed by the lumps <code>THINGS, LINEDEFS, SIDEDEFS, VERTEXES, SEGS, SSECTORS, NODES, SECTORS, REJECT, BLOCKMAP</code></td></tr>
+</table>
+<p>Level lump record sizes and fields (all 16-bit integers little-endian unless stated):</p>
+<table>
+<tr><th>Lump</th><th>Bytes/record</th><th>Fields</th></tr>
+<tr><td>VERTEXES</td><td>4</td><td>x, y (signed)</td></tr>
+<tr><td>LINEDEFS</td><td>14</td><td>start vertex, end vertex, flags, special, tag, right sidedef, left sidedef (<code>0xFFFF</code> = none; a line with no left side is a solid wall, a two-sided line is a window/doorway)</td></tr>
+<tr><td>SIDEDEFS</td><td>30</td><td>x offset, y offset, upper/lower/middle texture names (3 × 8 bytes), sector number</td></tr>
+<tr><td>SECTORS</td><td>26</td><td>floor height, ceiling height, floor texture (8 bytes), ceiling texture (8), light level, special, tag</td></tr>
+<tr><td>THINGS</td><td>10</td><td>x, y, angle, type, flags (type 1 = player 1 start; monsters, items, decorations have other numbers)</td></tr>
+<tr><td>SEGS</td><td>12</td><td>start vertex, end vertex, angle, linedef, direction, offset (pieces of linedefs after BSP splitting)</td></tr>
+<tr><td>SSECTORS</td><td>4</td><td>seg count, first seg (a convex sub-area, the leaves of the BSP)</td></tr>
+<tr><td>NODES</td><td>28</td><td>partition line (x, y, dx, dy), right bounding box (4 values), left bounding box (4 values), right child, left child (a child with the high bit <code>0x8000</code> set is a subsector index; otherwise a node index)</td></tr>
+</table>
+<p>Reference: the <a href="https://doomwiki.org/wiki/WAD">Doom Wiki: WAD</a> and <a href="https://doomwiki.org/wiki/Lump">Lump</a> pages, and its <a href="https://doomwiki.org/wiki/Linedef">Linedef</a>, <a href="https://doomwiki.org/wiki/Sector">Sector</a>, <a href="https://doomwiki.org/wiki/Thing">Thing</a> pages. The data is <b>3D-ish but stored 2D</b>: each sector has a floor and a ceiling height, and everything else is lines.</p>
+
+<h2>3. The BSP idea in five sentences</h2>
+<ol>
+<li>Pick one wall segment and extend it into an infinite line. All other walls are on its front or its back (split any that cross it). That line is a <b>node</b>.</li>
+<li>Recursively do the same for the front group and the back group, until each group is convex (a <b>subsector</b>: a convex piece of floor).</li>
+<li>At run time, for a viewer at (x, y) test which side of the node's line the viewer is on. That side is <em>nearer</em> to the viewer than the other side, at every level of the tree.</li>
+<li>Visit the near child first, then the far child: this yields all walls strictly <b>front to back</b>, without sorting, in time proportional to the number of nodes visited.</li>
+<li>Maintain a record of which screen columns are already fully covered (a wall with no gap). Anything later in the traversal that falls into covered columns is skipped, so each screen column is written essentially once.</li>
+</ol>
+<p>The BSP is built <em>offline</em> by a tool (a "node builder") when the level is saved; the game just loads it from the NODES lump. This is the same pattern as your <code>--check</code>: pay the cost at build time to make runtime cheap. Read the explanation in Fabien Sanglard's <a href="https://fabiensanglard.net/doomIphone/doomClassicRenderer.php">Doom renderer notes</a> and the corresponding chapter of <a href="https://fabiensanglard.net/gebbdoom/">Game Engine Black Book: DOOM</a>.</p>
+
+<h2>4. Fixed-point numbers, tics and determinism</h2>
+<p><b>Fixed-point.</b> In 1993 on a 386 floating point was slow or absent. Doom stores a number as a 32-bit integer where the low 16 bits are the fraction: the real number is <code>raw / 65536</code>. Add and subtract are plain integer operations. Multiplying needs a 64-bit intermediate and a shift: <code>(a·b) &gt;&gt; 16</code>. Division: <code>(a &lt;&lt; 16) / b</code>. Angles are 32-bit unsigned numbers where the whole range is 360° ("binary angle measurement"), so wrap-around is automatic overflow.</p>
+<p><b>35 Hz tics and demos.</b> The game state advances in fixed ticks of 1/35 s, from player input and a fixed pseudo-random table, <em>never from wall-clock time or floating-point rounding</em>. So the same inputs always produce the same game. A Doom "demo" file is just the input of each tic (a few bytes per tic) plus the level and difficulty. That is why Doom speed-run demos are tiny and can be replayed for decades: and why a different result on another machine means a bug. Fixed-point arithmetic matters here because floating point can give slightly different results on different CPUs and compilers.</p>
+
+<h2>Project A – A WAD reader and automap</h2>
+<p>Goal: open a Doom-engine WAD (e.g. <a href="https://freedoom.github.io/">Freedoom</a>, a free-licensed game compatible with Doom, <code>freedoom1.wad</code>) and draw map <code>E1M1</code> as a top-down line map with your <code>Framebuffer</code>, with pan and zoom. Build it as a separate binary so it doesn't disturb the game: create <code>src/bin/wadmap.rs</code>; <code>cargo run --bin wadmap -- path/to/freedoom1.wad E1M1</code>. (Declare the shared modules with <code>#[path = "../fb.rs"] mod fb;</code> or move shared code into a library crate: the second is a good exercise in Cargo targets. See <a href="https://doc.rust-lang.org/cargo/reference/cargo-targets.html">Cargo targets</a>.)</p>
+
+<h3>A.1 Directory</h3>
+<p>Read the whole file with <a href="https://doc.rust-lang.org/std/fs/fn.read.html"><code>std::fs::read</code></a>. Write <code>le_i16(bytes, at)</code> and <code>le_i32(bytes, at)</code>, then parse the header and directory into <code>Vec&lt;Lump { name: String, offset: usize, size: usize }&gt;</code>. Print the first ten lump names and the total count.</p>
+<details><summary>Hint – little-endian integers</summary>
+<p><code>i32::from_le_bytes(b[at..at + 4].try_into().unwrap())</code>. A slice of exactly 4 bytes converts into <code>[u8; 4]</code> via <a href="https://doc.rust-lang.org/std/convert/trait.TryInto.html"><code>TryInto</code></a>; the <code>unwrap</code> is safe once you have checked the file is long enough. Note that this panics on a truncated file: decide what a "good error" would be, and return a <code>Result</code> instead.</p>
+</details>
+<details><summary>Hint – the name field</summary>
+<p><code>String::from_utf8_lossy(&amp;b[at + 8..at + 16]).trim_end_matches('\0').to_string()</code></p>
+</details>
+
+<h3>A.2 Find the level</h3>
+<p>Find the index of the marker lump named after the level (E1M1). Its lumps follow it: look up <code>VERTEXES</code>, <code>LINEDEFS</code> and <code>THINGS</code> in the <em>next ten entries only</em>: other levels also have lumps called VERTEXES. Why? What bug would you get if you searched the whole directory by name?</p>
+
+<h3>A.3 Parse and draw</h3>
+<ul>
+<li>Decode all vertices (4 bytes each) and linedefs (14 bytes each), and the player 1 start (THINGS, type 1).</li>
+<li>Compute the bounding box of all vertices, and derive a scale that fits the map in 320×200 (mind: Doom's y axis points <em>up</em>, the screen's points down).</li>
+<li>Draw each linedef with <code>fb.line</code>: white if it is one-sided (no left sidedef: a solid wall), grey if two-sided; draw the player start as a yellow dot.</li>
+<li>Add pan (arrow keys) and zoom (<kbd>+</kbd>/<kbd>-</kbd>), centred on the player start.</li>
+</ul>
+<div class="box check"><span class="tag">Checkpoint</span> You see a map that looks like a plausible Doom level: closed outer boundaries of one-sided lines, grey two-sided lines inside where sectors meet, and the player start inside a room. Print the counts of vertices, linedefs and things, and check them against the sizes of the lumps (<code>size / 4</code>, <code>size / 14</code>, <code>size / 10</code>). Those must divide evenly; if they don't, your offsets are wrong. Compare your counts with the Doom Wiki's page for the map if you use an original Doom WAD.</div>
+
+<h3>A.4 Stretch: look at the BSP</h3>
+<ol>
+<li>Parse NODES and walk the tree from the root: at each node, test which side of the partition line the player start is on using a cross product, and draw the partition line in a colour that depends on tree depth. Watch how the space is carved up.</li>
+<li>Now draw all <em>subsectors</em> in <b>front-to-back order</b> as numbers (the first visited = 1). Move the viewpoint with the arrow keys: the order changes. You just implemented the heart of Doom's renderer.</li>
+<li>Then stop and read the Black Book's chapter on rendering: you now know enough to follow it.</li>
+</ol>
+
+<h2>Project B – Fixed-point numbers</h2>
+<p>Create a newtype <code>Fixed(i32)</code> in its own module with: <code>from_f32</code>, <code>to_f32</code>, <code>mul</code>, <code>div</code> and the standard operators (<code>Add</code>, <code>Sub</code>, <code>Mul</code>, <code>Div</code>: see <a href="https://doc.rust-lang.org/std/ops/index.html"><code>std::ops</code></a>). Write tests first:</p>
+<ul>
+<li>1.5 × 2.25 == 3.375 exactly;</li>
+<li>from_f32(0.1).to_f32() is within 1/65536 of 0.1;</li>
+<li>what happens to <code>Fixed::from_f32(300.0).mul(Fixed::from_f32(300.0))</code>? (16 integer bits in the integer part! What range can you represent? How did Doom deal with that?)</li>
+<li>compare: a loop that adds 0.1 a million times in <code>f32</code> and in <code>Fixed</code>. Which is more exact? Which is <em>reproducible</em> across machines?</li>
+</ul>
+<details class="solution"><summary>Reference solution – the core</summary>
+<script type="text/plain" class="code" data-file="fixed.rs">
+const FRACBITS: i32 = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Fixed(pub i32);
+
+impl Fixed {
+    pub fn from_f32(v: f32) -> Fixed {
+        Fixed((v * (1 << FRACBITS) as f32).round() as i32)
+    }
+
+    pub fn to_f32(self) -> f32 {
+        self.0 as f32 / (1 << FRACBITS) as f32
+    }
+
+    /// Multiply using a 64-bit intermediate so the product does not overflow before the shift.
+    pub fn mul(self, o: Fixed) -> Fixed {
+        Fixed(((self.0 as i64 * o.0 as i64) >> FRACBITS) as i32)
+    }
+
+    pub fn div(self, o: Fixed) -> Fixed {
+        Fixed((((self.0 as i64) << FRACBITS) / o.0 as i64) as i32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiplies_exactly_representable_numbers() {
+        let r = Fixed::from_f32(1.5).mul(Fixed::from_f32(2.25));
+        assert_eq!(r, Fixed::from_f32(3.375));
+    }
+
+    #[test]
+    fn conversion_error_is_below_one_unit_in_the_last_place() {
+        assert!((Fixed::from_f32(0.1).to_f32() - 0.1).abs() <= 1.0 / 65536.0);
+    }
+}
+</script>
+</details>
+
+<h2>Project C – Deterministic replays</h2>
+<p>Your <code>Game::update(&amp;Input, dt)</code> already has the right shape. Add:</p>
+<ol>
+<li><b>Fixed ticks.</b> In <code>main</code>, instead of passing the measured <code>dt</code>, use an <em>accumulator</em>: <code>acc += dt; while acc &gt;= 1.0/35.0 { game.update(&amp;input, 1.0/35.0); acc -= 1.0/35.0; }</code> (cap <code>acc</code> to avoid a spiral of death after a stall). Rendering happens once per frame. Does the game still feel the same? (Read <a href="https://gafferongames.com/post/fix_your_timestep/">Fix Your Timestep</a> to the end, including interpolation.)</li>
+<li><b>Recording.</b> Add a <code>--record file</code> flag: every tick, append the <code>Input</code> as one line of text (<code>forward strafe turn fire use restart</code>) to the file. On exit, flush.</li>
+<li><b>Playback.</b> <code>--play file</code> reads the lines and feeds them to <code>game.update</code> instead of the keyboard. You should see the exact same run.</li>
+<li><b>The determinism test.</b> A unit test: create two <code>Game</code>s from the same level, feed the same scripted sequence of 1000 inputs to both and assert that player position, health, ammo and every entity's health are equal. If you introduced any dependence on wall-clock time, a hash map's random iteration order or an unseeded random source, this test would catch it. Try to break it on purpose.</li>
+</ol>
+<details><summary>Hint – scripted input</summary>
+<p>Generate the input from the tick number with a pure function, e.g. <code>forward = 1 if (tick / 40) % 2 == 0</code>, <code>turn = 1 if tick % 90 &lt; 20</code>, <code>fire = tick % 25 == 0</code>. Expose what you compare via a small <code>fn snapshot(&amp;self) -&gt; (f32, f32, i32, i32, Vec&lt;i32&gt;)</code> on <code>Game</code>.</p>
+</details>
+<div class="box docs"><span class="tag">Do you understand it?</span>
+What would break replays if monsters used <code>std::time::Instant</code> to decide when to shoot? If you used the <code>rand</code> crate with a time-based seed? If you changed the damage value between recording and playback?
+</div>
+
+<h2>Reading plan</h2>
+<table>
+<tr><th>Order</th><th>What</th><th>Why</th></tr>
+<tr><td>1</td><td><a href="https://lodev.org/cgtutor/raycasting.html">Lode's raycasting tutorial</a> (if you haven't)</td><td>Matches your engine one-to-one</td></tr>
+<tr><td>2</td><td><a href="https://doomwiki.org/wiki/Doom_rendering_engine">Doom Wiki: Doom rendering engine</a> and <a href="https://doomwiki.org/wiki/Node">Node</a>, <a href="https://doomwiki.org/wiki/Subsector">Subsector</a></td><td>Compact reference</td></tr>
+<tr><td>3</td><td><a href="https://fabiensanglard.net/gebbdoom/">Game Engine Black Book: DOOM</a> (Fabien Sanglard)</td><td>The best deep description: rendering, the engine's data flow, the history</td></tr>
+<tr><td>4</td><td><a href="https://github.com/id-Software/DOOM">The original source</a>: start with <code>linuxdoom-1.10/r_bsp.c</code>, <code>r_segs.c</code>, <code>m_fixed.c</code>, <code>d_main.c</code></td><td>It is readable, about 40k lines of C: you will recognise the concepts</td></tr>
+<tr><td>5</td><td><a href="https://www.chocolate-doom.org/">Chocolate Doom</a> source</td><td>A faithful, cleaned-up port; good for tracing "what happens in a tic"</td></tr>
+<tr><td>6</td><td><a href="https://gameprogrammingpatterns.com/">Game Programming Patterns</a>: Game Loop, Update Method, State, Flyweight, Spatial Partition</td><td>The vocabulary for what Doom does</td></tr>
+</table>
+
+<h2>What Doom teaches about everyday engineering</h2>
+<table>
+<tr><th>Doom idea</th><th>The same idea at work</th></tr>
+<tr><td>The engine is generic, the game is <b>data</b> (WAD)</td><td>Configuration over code; plug-in architectures; why mods and levels exist at all. Treat your data formats as products.</td></tr>
+<tr><td>Expensive work happens <b>offline</b> (BSP build, blockmap, reject)</td><td>Build steps, indexes in databases, caches, precomputed reports. Decide what to compute at build time vs. request time.</td></tr>
+<tr><td><b>Deterministic simulation</b> (fixed tics, seeded randomness, inputs as the only source of change)</td><td>Reproducible bugs, event sourcing, replayable test fixtures, "record production traffic and replay it".</td></tr>
+<tr><td><b>Hard constraints</b> drove clever design (386 CPU, 4 MB RAM, 35 fps)</td><td>Performance budgets: decide what you can afford per frame/request before you design.</td></tr>
+<tr><td><b>Spatial partitioning</b> (BSP, blockmap)</td><td>Choosing the data structure that answers your <em>query</em> fast: indexes, tries, k-d trees, sharding by key.</td></tr>
+<tr><td><b>State tables</b> for monsters (state → next state + action)</td><td>Explicit state machines instead of nested flags; workflow engines.</td></tr>
+<tr><td><b>Tools around the game</b> (node builders, editors, demos for testing)</td><td>Investing in tooling and fast feedback loops is part of the product.</td></tr>
+<tr><td>Open sourcing it and keeping the format stable gave it <b>30+ years</b> of life</td><td>Stable interfaces and documented formats outlive the original code.</td></tr>
+</table>
+
+<div class="box check"><span class="tag">Checkpoint</span>
+<ul class="tasks">
+<li><label><input type="checkbox" data-id="c1"> Project A: a recognisable Doom map is drawn from a real WAD, with pan and zoom.</label></li>
+<li><label><input type="checkbox" data-id="c2"> Project B: <code>Fixed</code> passes its tests, and you can explain the overflow range.</label></li>
+<li><label><input type="checkbox" data-id="c3"> Project C: a recorded run replays identically, and the determinism test passes (and fails when you sabotage it).</label></li>
+<li><label><input type="checkbox" data-id="c4"> You can explain to someone else why Doom needs no z-buffer for walls.</label></li>
+</ul>
+</div>
+
+<h2>Where next?</h2>
+<ul>
+<li><b>Upgrade your engine</b> to sectors: replace the grid with a list of sectors, each a polygon with floor and ceiling heights. Keep the raycaster but cast against line segments (a ray/segment intersection is a nice piece of algebra). Then add variable floor heights: stairs and lifts. This is a complete project on its own and would turn your engine from Wolfenstein-class into Doom-class.</li>
+<li><b>Port to the WAD data:</b> render a real level in 3D using your own renderer, from the vertices, linedefs, sidedefs and sectors you parsed in Project A.</li>
+<li><b>Other Rust game-development paths:</b> <a href="https://bevyengine.org/">Bevy</a> (ECS game engine), <a href="https://github.com/Rust-SDL2/rust-sdl2">SDL2</a> bindings, <a href="https://wgpu.rs/">wgpu</a> (GPU graphics). You now understand what they do for you.</li>
+</ul>
+
+<div class="box lesson"><span class="tag">The meta-lesson</span>
+You started by drawing one pixel and ended by reading how a 1993 renderer organised space. The process you used (derive the maths on paper, build the smallest slice, test the pure parts, make the invisible visible, read the original) is the same process for any new domain at work. Keep the habit: first the pencil, then the docs, then the assistant, and then only to check yourself.
+</div>
+
+<nav class="bottom"><a href="lab08-level-design.html">← Lab 8</a><a href="index.html">Back to the index →</a></nav>
+</main>
+</body>
+</html>

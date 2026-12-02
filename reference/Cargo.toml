@@ -1,0 +1,11 @@
+[package]
+name = "rustdoom"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+minifb = "0.27"
+
+# Debug builds of software renderers are painfully slow, so we optimise even in debug.
+[profile.dev]
+opt-level = 3

@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lab 5 – Sprites and the z-buffer</title>
+<link rel="stylesheet" href="style.css">
+<script src="labs.js" defer></script>
+</head>
+<body>
+<nav class="top"><a href="index.html">Index</a><a href="lab04-textures.html">← Lab 4</a><a href="lab06-combat.html">Lab 6 →</a></nav>
+<main>
+<h1>Lab 5 – Sprites and the z-buffer</h1>
+<p class="meta">Time: 3–4 hours · New Rust: enums, <code>derive</code>, sorting with <code>sort_by</code>, lifetimes with explicit annotation, <code>Vec</code> of tuples · New idea: camera-space transform, depth buffer, painter's algorithm</p>
+
+<div class="box goal"><span class="tag">Goal</span>
+Place monsters, health packs, ammo and an exit marker in the level (from characters in the level file) and draw them as 2D images that stand in the 3D world, shrink with distance, are hidden correctly behind walls, and have transparent backgrounds.
+</div>
+
+<h2>Concepts</h2>
+
+<h3>Billboards</h3>
+<p>Doom's monsters are flat pictures that always face the camera ("sprites"). We draw each as a screen-aligned square whose size and position come from the sprite's position relative to the camera.</p>
+
+<h3>World to camera space</h3>
+<p>For a sprite at S, let <code>r = S − P</code>. Split <code>r</code> into the part along the view direction and the part to the right, using dot products with the two perpendicular unit vectors D = (cos θ, sin θ) and Rt = (−sin θ, cos θ):</p>
+<p style="margin-left:2rem"><code>depth = r · D = r.x·cosθ + r.y·sinθ</code><br>
+<code>lateral = r · Rt = −r.x·sinθ + r.y·cosθ</code></p>
+<p>Both are the distances you would measure if you turned your head so that you faced along D. Skip sprites with <code>depth &lt; 0.2</code> (behind you or inside you).</p>
+
+<h3>Camera space to screen</h3>
+<p>From lab 3, the ray for column <code>cameraX</code> is D + C·cameraX with <code>C = Rt·FOV</code>. A point at (depth, lateral) lies on that ray when <code>lateral / depth = FOV · cameraX</code>. Solve for cameraX and convert to a pixel:</p>
+<p style="margin-left:2rem"><code>cameraX = lateral / (depth · FOV)</code><br>
+<code>screen_x = (cameraX + 1) / 2 · W</code></p>
+<p>Size on screen is the same inverse-distance rule as for walls: <code>size = H / depth</code> pixels (a one-unit-tall sprite whose feet are on the floor and head at the ceiling's height, centred on the horizon). Choose which unit square your art fills: our 64×64 sprite images are one cell wide and one wall tall.</p>
+
+<h3>Depth buffer (z-buffer)</h3>
+<p>A sprite behind a wall must not be drawn over the wall. In lab 4 we saved <code>zbuf[x]</code> = distance to the wall in each column. When drawing a sprite column, <b>skip it if the sprite's depth is greater than <code>zbuf[x]</code></b>. That's the entire visibility test. (It is an approximation: the whole sprite uses its centre depth. For Doom-style monsters it is good enough.)</p>
+
+<h3>Order between sprites</h3>
+<p>Two sprites overlapping on screen must have the nearer one on top. We draw <em>far to near</em> and let later draws overwrite earlier ones: the <b>painter's algorithm</b>. Sort by squared distance (no need for a square root to compare).</p>
+
+<h3>Transparency</h3>
+<p>Sprite images are drawn inside a 64×64 square, but monsters are not square. A texel with alpha 0 (value <code>0</code>) is skipped. Our <code>rgb()</code> always sets alpha to 0xFF, so <code>c &gt;&gt; 24 == 0</code> identifies "transparent".</p>
+
+<h2>Tasks</h2>
+
+<h3>5.1 Entities</h3>
+<p>Create <code>src/entity.rs</code> with <code>pub enum Kind { Enemy, Health, Ammo, Exit }</code> (derive <code>Clone, Copy, PartialEq, Eq, Debug</code>; look at <a href="https://doc.rust-lang.org/book/appendix-03-derivable-traits.html">derivable traits</a> to see what each gives you) and a struct <code>Entity</code> with <code>kind, x, y, health: i32, alerted: bool, cooldown: f32</code> and <code>Entity::new(kind, x, y)</code> (enemies start with 60 health, others 0). In lab 6 the extra fields come alive.</p>
+<details class="solution"><summary>Reference solution – src/entity.rs</summary>
+<script type="text/plain" class="code" data-file="src/entity.rs">
+//! Things that live in the level but are not walls: monsters, pickups, the exit.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Enemy,
+    Health,
+    Ammo,
+    Exit,
+}
+
+#[derive(Clone)]
+pub struct Entity {
+    pub kind: Kind,
+    pub x: f32,
+    pub y: f32,
+    pub health: i32,
+    pub alerted: bool,
+    pub cooldown: f32,
+}
+
+impl Entity {
+    pub fn new(kind: Kind, x: f32, y: f32) -> Entity {
+        let health = if kind == Kind::Enemy { 60 } else { 0 };
+        Entity { kind, x, y, health, alerted: false, cooldown: 0.0 }
+    }
+}
+</script>
+</details>
+
+<h3>5.2 Spawns in the level format</h3>
+<p>Extend <code>Level</code> with <code>pub spawns: Vec&lt;(Kind, f32, f32)&gt;</code>. In <code>parse</code>, <code>E</code> → enemy, <code>h</code> → health, <code>a</code> → ammo, <code>X</code> → exit: each pushes a spawn at the cell centre and sets the cell to <code>0</code> (floor). Add <code>mod entity;</code> to <code>main.rs</code> and <code>use crate::entity::Kind;</code> to <code>level.rs</code>. Add a unit test: the map <code>"#####\n#PhE#\n#####"</code> has two spawns.</p>
+<details class="solution"><summary>Reference solution – new match arms in Level::parse</summary>
+<script type="text/plain" class="code" data-file="src/level.rs (inside the match on ch)">
+                    'E' => {
+                        spawns.push((Kind::Enemy, x as f32 + 0.5, y as f32 + 0.5));
+                        0
+                    }
+                    'h' => {
+                        spawns.push((Kind::Health, x as f32 + 0.5, y as f32 + 0.5));
+                        0
+                    }
+                    'a' => {
+                        spawns.push((Kind::Ammo, x as f32 + 0.5, y as f32 + 0.5));
+                        0
+                    }
+                    'X' => {
+                        spawns.push((Kind::Exit, x as f32 + 0.5, y as f32 + 0.5));
+                        0
+                    }
+</script>
+<p>Declare <code>let mut spawns = Vec::new();</code> before the loops and add <code>spawns</code> to the <code>Ok(Level {...})</code>.</p>
+</details>
+
+<h3>5.3 Sprite images</h3>
+<p>Add five textures to <code>Textures</code>: <code>enemy</code>, <code>enemy_dead</code>, <code>health</code>, <code>ammo</code>, <code>exit</code>. Each is a 64×64 closure returning an opaque <code>rgb(...)</code> or <code>0</code> for transparent. Draw with simple geometry: a helper <code>ellipse(x, y, cx, cy, rx, ry) -&gt; bool</code> and range checks like <code>(14..50).contains(&amp;x)</code>. The feet of standing sprites should be near the bottom of the image (row 60) because the sprite's bottom edge is drawn at floor level. Design your own monster!</p>
+<details class="solution"><summary>Reference solution – sprite textures</summary>
+<script type="text/plain" class="code" data-file="src/textures.rs (additions)">
+fn ellipse(x: usize, y: usize, cx: f32, cy: f32, rx: f32, ry: f32) -> bool {
+    let dx = (x as f32 - cx) / rx;
+    let dy = (y as f32 - cy) / ry;
+    dx * dx + dy * dy < 1.0
+}
+
+// new fields in struct Textures:
+//     pub enemy: Texture,
+//     pub enemy_dead: Texture,
+//     pub health: Texture,
+//     pub ammo: Texture,
+//     pub exit: Texture,
+
+// new values inside Textures::new():
+            enemy: Texture::from_fn(|x, y| {
+                let (fx, fy) = (x as f32, y as f32);
+                let eye = |cx: f32| ((fx - cx).powi(2) + (fy - 12.0).powi(2)).sqrt() < 2.5;
+                if eye(26.0) || eye(38.0) {
+                    rgb(255, 230, 0)
+                } else if ellipse(x, y, 32.0, 14.0, 9.0, 10.0) {
+                    rgb(170, 80, 50)
+                } else if ellipse(x, y, 32.0, 40.0, 16.0, 17.0) {
+                    rgb(150, 60 + noise(x, y, 20), 40)
+                } else if y >= 54 && ((22..28).contains(&x) || (36..42).contains(&x)) {
+                    rgb(80, 30, 20)
+                } else {
+                    0
+                }
+            }),
+            enemy_dead: Texture::from_fn(|x, y| {
+                if ellipse(x, y, 32.0, 58.0, 22.0, 5.0) {
+                    rgb(120, 30, 30)
+                } else {
+                    0
+                }
+            }),
+            health: Texture::from_fn(|x, y| {
+                let in_box = (14..50).contains(&x) && (36..60).contains(&y);
+                let cross = ((29..35).contains(&x) && (40..56).contains(&y))
+                    || ((20..44).contains(&x) && (45..51).contains(&y));
+                if cross {
+                    rgb(220, 20, 20)
+                } else if in_box {
+                    rgb(235, 235, 235)
+                } else {
+                    0
+                }
+            }),
+            ammo: Texture::from_fn(|x, y| {
+                if (18..46).contains(&x) && (38..60).contains(&y) {
+                    if (44..48).contains(&y) { rgb(220, 180, 40) } else { rgb(120, 100, 40) }
+                } else {
+                    0
+                }
+            }),
+            exit: Texture::from_fn(|x, y| {
+                let d = ((x as f32 - 32.0).powi(2) + (y as f32 - 40.0).powi(2)).sqrt();
+                if d < 22.0 {
+                    if (d as i32 / 4) % 2 == 0 { rgb(60, 255, 120) } else { rgb(10, 120, 60) }
+                } else {
+                    0
+                }
+            }),
+</script>
+</details>
+
+<h3>5.4 <code>render_sprites</code></h3>
+<p>In <code>render.rs</code> write</p>
+<p><code>pub fn render_sprites(fb: &amp;mut Framebuffer, tex: &amp;Textures, p: &amp;Player, entities: &amp;[Entity], zbuf: &amp;[f32])</code></p>
+<p>plus a helper that picks the texture for an entity (a dead enemy uses <code>enemy_dead</code>): <code>fn sprite_texture&lt;'a&gt;(t: &amp;'a Textures, e: &amp;Entity) -&gt; &amp;'a Texture</code>. Here the lifetime annotation is required because there are two reference parameters and the compiler cannot guess which one the result borrows from. Read <a href="https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html">Book 10.3</a> if this is new.</p>
+<p>Algorithm:</p>
+<ol>
+<li>Build <code>Vec&lt;(f32, usize)&gt;</code> of (squared distance, index); sort far to near.</li>
+<li>For each: compute depth and lateral; skip if depth &lt; 0.2; compute cameraX, <code>size</code>, screen centre x, <code>x0 = cx − size/2</code>, <code>y0 = H/2 − size/2</code>, light by depth.</li>
+<li>For each screen column from <code>max(x0, 0)</code> to <code>min(x0 + size, W)</code>: skip if <code>depth ≥ zbuf[x]</code>. Texture column: <code>(x − x0)·64/size</code>. For each screen row in the clipped range: texture row <code>(y − y0)·64/size</code>; skip transparent texels; write <code>shade(c, light)</code>.</li>
+</ol>
+<details><summary>Hint – integer vs. float</summary>
+<p>Working in <code>i32</code> for screen positions and converting to <code>usize</code> only for indexing avoids many casts to and from negative numbers. <code>(sx - x0) as usize * TS / size as usize</code> reads as <code>((sx−x0) as usize) * TS / (size as usize)</code>, because <code>as</code> binds tighter than <code>*</code>.</p>
+</details>
+<details class="solution"><summary>Reference solution – render_sprites</summary>
+<script type="text/plain" class="code" data-file="src/render.rs">
+fn sprite_texture<'a>(t: &'a Textures, e: &Entity) -> &'a Texture {
+    match e.kind {
+        Kind::Enemy => {
+            if e.health <= 0 { &t.enemy_dead } else { &t.enemy }
+        }
+        Kind::Health => &t.health,
+        Kind::Ammo => &t.ammo,
+        Kind::Exit => &t.exit,
+    }
+}
+
+/// Draw entities as flat billboards, far to near, hidden where a wall is closer (z-buffer test).
+pub fn render_sprites(fb: &mut Framebuffer, tex: &Textures, p: &Player, entities: &[Entity], zbuf: &[f32]) {
+    let (dx, dy) = (p.angle.cos(), p.angle.sin());
+    let mut order: Vec<(f32, usize)> = entities
+        .iter()
+        .enumerate()
+        .map(|(i, e)| ((e.x - p.x).powi(2) + (e.y - p.y).powi(2), i))
+        .collect();
+    order.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap()); // farthest first
+
+    let (w, h) = (fb.w as i32, fb.h as i32);
+    for (_, i) in order {
+        let e = &entities[i];
+        let rx = e.x - p.x;
+        let ry = e.y - p.y;
+        let depth = rx * dx + ry * dy; // distance along the view direction
+        if depth < 0.2 {
+            continue; // behind us or too close
+        }
+        let lateral = -rx * dy + ry * dx; // distance to the right of the view direction
+        let cam = lateral / (depth * FOV);
+        let size = (h as f32 / depth) as i32;
+        if size <= 0 {
+            continue;
+        }
+        let sprite = sprite_texture(tex, e);
+        let cx = ((cam + 1.0) * 0.5 * w as f32) as i32;
+        let x0 = cx - size / 2;
+        let y0 = h / 2 - size / 2;
+        let light = (1.0 / (1.0 + depth * 0.18)).clamp(0.12, 1.0);
+
+        for sx in x0.max(0)..(x0 + size).min(w) {
+            if depth >= zbuf[sx as usize] {
+                continue; // a wall is in front of this column
+            }
+            let tx = ((sx - x0) as usize * TS / size as usize).min(TS - 1);
+            for sy in y0.max(0)..(y0 + size).min(h) {
+                let ty = ((sy - y0) as usize * TS / size as usize).min(TS - 1);
+                let c = sprite.get(tx, ty);
+                if c >> 24 == 0 {
+                    continue; // transparent
+                }
+                fb.pixels[sy as usize * fb.w + sx as usize] = shade(c, light);
+            }
+        }
+    }
+}
+</script>
+<p>Imports for <code>render.rs</code>: <code>crate::entity::{Entity, Kind}</code>, <code>crate::textures::{Texture, Textures, TS}</code>.</p>
+</details>
+
+<h3>5.5 Use it</h3>
+<p>Save the arena level as <code>levels/arena.txt</code> (also in <code>reference/extras/arena.txt</code>) and load it instead of <code>test.txt</code>:</p>
+<script type="text/plain" class="code" data-file="levels/arena.txt">
+; Arena - used in labs 5 and 6 (no doors yet). Rename or delete it in lab 7.
+##################
+#P...............#
+#........E.......#
+#..%%........%%..#
+#..%%...h....%%..#
+#................#
+#....E.......a...#
+#...............X#
+##################
+</script>
+<p>In <code>main.rs</code>: build <code>let entities: Vec&lt;Entity&gt; = level.spawns.iter().map(|&amp;(k, x, y)| Entity::new(k, x, y)).collect();</code>, and after <code>render_world</code> call <code>render::render_sprites(&amp;mut fb, &amp;textures, &amp;player, &amp;entities, &amp;zbuf);</code>. Also add the entities to the top-down view as coloured dots; it helps debugging.</p>
+
+<div class="box check"><span class="tag">Checkpoint</span>
+<ul class="tasks">
+<li><label><input type="checkbox" data-id="c1"> Two monsters, a health pack, an ammo box and a green exit portal are visible and shrink smoothly as you walk away.</label></li>
+<li><label><input type="checkbox" data-id="c2"> A sprite disappears column by column as it passes behind a pillar edge, never in front of it.</label></li>
+<li><label><input type="checkbox" data-id="c3"> The sprites' feet touch the floor and stay put on the floor as you move (they do not float up or down).</label></li>
+<li><label><input type="checkbox" data-id="c4"> Turning around so that a sprite is behind you makes it vanish; no ghost image appears mirrored in front.</label></li>
+<li><label><input type="checkbox" data-id="c5"> Two overlapping monsters: the nearer is in front.</label></li>
+</ul>
+</div>
+
+<div class="box warn"><span class="tag">Common bugs</span>
+<ul>
+<li><b>Sprite is mirrored left/right:</b> you used <code>depth·FOV</code> with the wrong sign of <code>lateral</code>, i.e. the right vector has the wrong sign.</li>
+<li><b>Sprites visible behind you:</b> missing <code>depth &lt; 0.2</code> check; negative depth gives negative size and weird loops.</li>
+<li><b>Sprites show through walls:</b> comparing against the wrong array or the wrong distance (use the same perpendicular-distance concept as the walls).</li>
+<li><b>Big black squares:</b> transparent texels (value 0) drawn as black; check <code>c &gt;&gt; 24 == 0</code>. Also check that <code>rgb()</code> sets the alpha byte.</li>
+</ul>
+</div>
+
+<h2>Exercises</h2>
+<ol>
+<li><b>Break it on purpose:</b> remove the sort. Walk around two monsters that overlap. Describe the artefact.</li>
+<li><b>Break it differently:</b> remove the z-buffer test and observe how things look when a sprite is behind a wall.</li>
+<li><b>Better visibility test:</b> our test uses the sprite's centre depth for every column. Construct a case where this goes wrong (a sprite partially hidden by a corner that is <em>nearer than the sprite centre on one side and farther on the other</em>) and think about how you would handle it. (Doom clips sprites against wall segments properly, one reason it is more complex.)</li>
+<li><b>Animation:</b> give the monster two frames and alternate them every 0.3 s while it "moves" (lab 6).</li>
+<li><b>Vertical offset:</b> add a float <code>z</code> to entities to draw a hovering item. How does <code>y0</code> change?</li>
+<li><b>Eight-direction monsters</b> (as in Doom): choose a sprite frame from the angle between the monster's facing and the direction to the player. Which dot product would you use, and what is the sign convention?</li>
+</ol>
+
+<div class="box lesson"><span class="tag">Lesson for work</span>
+<b>Coordinate-space transforms are everywhere</b>: world → camera → screen is the same shape of problem as request → internal model → response, or UTC → local time → display string. Do the conversion once at the boundary, name the spaces (<em>depth</em>, <em>lateral</em>, <em>screen_x</em>), and the rest of the code gets simple. And the z-buffer is a lovely general trick: <em>keep a cheap per-slot summary of what is already there</em>, then reject new work against it before doing the expensive part.
+</div>
+
+<nav class="bottom"><a href="lab04-textures.html">← Lab 4</a><a href="lab06-combat.html">Lab 6: Combat: shooting, AI, HUD →</a></nav>
+</main>
+</body>
+</html>

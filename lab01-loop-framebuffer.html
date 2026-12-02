@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lab 1 – Game loop and framebuffer</title>
+<link rel="stylesheet" href="style.css">
+<script src="labs.js" defer></script>
+</head>
+<body>
+<nav class="top"><a href="index.html">Index</a><a href="lab00-setup.html">← Lab 0</a><a href="lab02-map-player.html">Lab 2 →</a></nav>
+<main>
+<h1>Lab 1 – Game loop and framebuffer</h1>
+<p class="meta">Time: 2–3 hours · New Rust: modules, structs and <code>impl</code>, <code>&amp;mut self</code>, integer types, <code>f32</code> · New idea: delta time, clipping, Bresenham</p>
+
+<div class="box goal"><span class="tag">Goal</span>
+Build <code>src/fb.rs</code>, a small drawing library (<code>Framebuffer</code> with <code>set</code>, <code>rect</code>, <code>line</code>, <code>clear</code> plus colour helpers), and a main loop that measures elapsed time. Demonstrate both with a bouncing box, a rotating line and an FPS counter in the window title.
+</div>
+
+<h2>Concepts</h2>
+
+<h3>The game loop and delta time</h3>
+<p>A game is a loop: <em>read input → update the world → draw → repeat</em>. The trap is tying the world to frame rate. If you move the player by 0.05 each frame, they are twice as fast on a 120 Hz machine as on 60 Hz. The fix is <b>delta time</b> (<code>dt</code>): measure how many seconds the last frame took, and express all speeds in <em>units per second</em>: <code>x += speed * dt</code>.</p>
+<p>Two refinements you will use throughout: <b>clamp <code>dt</code></b> (<code>.min(0.05)</code>) so that a stall, such as dragging the window, does not teleport everything through walls, and <b>keep input, update and render separate</b> so each can change independently. Read <a href="https://gafferongames.com/post/fix_your_timestep/">Fix Your Timestep</a> (Glenn Fiedler). We will use a variable step; real Doom used a fixed 35 Hz tick, which comes back in lab 9.</p>
+
+<h3>Signed coordinates, unsigned indices</h3>
+<p>Screen coordinates will go negative or past the edge (a sprite half off the screen). Take <code>i32</code> coordinates in drawing functions, and check bounds <em>before</em> converting to <code>usize</code> for the array index. Converting a negative <code>i32</code> with <code>as usize</code> gives a huge number, not an error. This is why <code>set</code> is bounds-checked: <b>the clipping rule lives in exactly one place</b>.</p>
+
+<h3>Bresenham's line algorithm</h3>
+<p>To draw a line from (x0, y0) to (x1, y1) with only integer arithmetic: walk one pixel at a time and decide, each step, whether to also step in the other axis. Keep an <em>error</em> term that measures how far the pixel is from the ideal line. Let <code>dx = |x1 − x0|</code>, <code>dy = −|y1 − y0|</code> (negative on purpose), <code>sx, sy</code> = ±1 step directions, <code>err = dx + dy</code>.</p>
+<ol>
+<li>Plot (x, y). Stop if you are at the end.</li>
+<li><code>e2 = 2 * err</code>.</li>
+<li>If <code>e2 ≥ dy</code>: the x-step reduces error, so <code>err += dy; x += sx</code>.</li>
+<li>If <code>e2 ≤ dx</code>: the y-step reduces error, so <code>err += dx; y += sy</code>.</li>
+</ol>
+<p>Both steps can happen in one iteration (a diagonal move). Work through (0,0)→(5,2) on paper and write down the pixels. Background: <a href="https://en.wikipedia.org/wiki/Bresenham%27s_line_algorithm">Wikipedia: Bresenham's line algorithm</a>.</p>
+
+<h3>Modules in Rust</h3>
+<p>A file <code>src/fb.rs</code> becomes a module when <code>main.rs</code> declares <code>mod fb;</code>. Its items are private unless marked <code>pub</code>. Use them with <code>use fb::{rgb, Framebuffer};</code>. Read <a href="https://doc.rust-lang.org/book/ch07-02-defining-modules-to-control-scope-and-privacy.html">Book ch. 7.2</a>.</p>
+
+<h2>Tasks</h2>
+
+<h3>1.1 Colour helpers</h3>
+<p>In a new file <code>src/fb.rs</code> write:</p>
+<ul>
+<li><code>pub fn rgb(r: u8, g: u8, b: u8) -&gt; u32</code> returning <code>0xFF000000 | r&lt;&lt;16 | g&lt;&lt;8 | b</code>. (The top byte is "alpha"; minifb ignores it, but later we use alpha 0 to mean "transparent pixel".)</li>
+<li><code>pub fn shade(c: u32, f: f32) -&gt; u32</code> which multiplies each colour channel by <code>f</code> (clamped to 0..1). This is how we will do distance darkening later.</li>
+</ul>
+
+<h3>1.2 The Framebuffer</h3>
+<p>Write <code>pub struct Framebuffer { pub w: usize, pub h: usize, pub pixels: Vec&lt;u32&gt; }</code> with methods:</p>
+<table>
+<tr><th>Method</th><th>Behaviour</th></tr>
+<tr><td><code>new(w, h)</code></td><td>All pixels zero.</td></tr>
+<tr><td><code>clear(c)</code></td><td>Fill with colour <code>c</code>. (Look at <code>slice::fill</code>.)</td></tr>
+<tr><td><code>set(x: i32, y: i32, c: u32)</code></td><td>Write the pixel; <b>silently ignore</b> out-of-bounds coordinates.</td></tr>
+<tr><td><code>rect(x, y, w, h: i32, c)</code></td><td>Filled rectangle; may extend past the screen.</td></tr>
+<tr><td><code>line(x0, y0, x1, y1: i32, c)</code></td><td>Bresenham, all eight octants.</td></tr>
+</table>
+
+<details><summary>Hint – borrowing</summary>
+<p>Methods that change the buffer take <code>&amp;mut self</code>. <code>rect</code> can call <code>self.set(...)</code> inside its loops; that is fine because each call borrows <code>self</code> only for its duration.</p>
+</details>
+<details><summary>Hint – the bounds check</summary>
+<p><code>if x &gt;= 0 &amp;&amp; y &gt;= 0 &amp;&amp; (x as usize) &lt; self.w &amp;&amp; (y as usize) &lt; self.h</code>. The parentheses around <code>x as usize</code> are required: without them Rust parses <code>usize &lt; self.w</code> as the start of a generic type.</p>
+</details>
+<details class="solution"><summary>Reference solution – src/fb.rs</summary>
+<script type="text/plain" class="code" data-file="src/fb.rs">
+//! A software framebuffer: a Vec<u32> of 0xAARRGGBB pixels plus drawing helpers.
+
+pub fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
+}
+
+/// Multiply a colour by `f` (0.0 = black, 1.0 = unchanged).
+pub fn shade(c: u32, f: f32) -> u32 {
+    let f = f.clamp(0.0, 1.0);
+    let r = (((c >> 16) & 0xFF) as f32 * f) as u8;
+    let g = (((c >> 8) & 0xFF) as f32 * f) as u8;
+    let b = ((c & 0xFF) as f32 * f) as u8;
+    rgb(r, g, b)
+}
+
+pub struct Framebuffer {
+    pub w: usize,
+    pub h: usize,
+    pub pixels: Vec<u32>,
+}
+
+impl Framebuffer {
+    pub fn new(w: usize, h: usize) -> Framebuffer {
+        Framebuffer { w, h, pixels: vec![0; w * h] }
+    }
+
+    pub fn clear(&mut self, c: u32) {
+        self.pixels.fill(c);
+    }
+
+    /// Bounds-checked pixel write. Off-screen coordinates are silently ignored.
+    pub fn set(&mut self, x: i32, y: i32, c: u32) {
+        if x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h {
+            self.pixels[y as usize * self.w + x as usize] = c;
+        }
+    }
+
+    pub fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: u32) {
+        for yy in y..y + h {
+            for xx in x..x + w {
+                self.set(xx, yy, c);
+            }
+        }
+    }
+
+    /// Bresenham's line algorithm (integer only).
+    pub fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: u32) {
+        let (mut x, mut y) = (x0, y0);
+        let dx = (x1 - x0).abs();
+        let dy = -(y1 - y0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        loop {
+            self.set(x, y, c);
+            if x == x1 && y == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
+            }
+        }
+    }
+}
+</script>
+<p>In lab 6 you will add one more method, <code>tint</code>, for the red damage flash.</p>
+</details>
+
+<h3>1.3 A time-based main loop</h3>
+<p>Rewrite <code>main.rs</code> so that it: declares <code>mod fb;</code>; keeps the window setup from lab 0; draws into a <code>Framebuffer</code> (not a bare Vec) and passes <code>&amp;fb.pixels</code> to <code>update_with_buffer</code>; and each frame:</p>
+<ol>
+<li>computes <code>dt</code> in seconds from <code>Instant::now()</code> and the previous frame time, clamped to at most 0.05;</li>
+<li><b>update:</b> moves a 20×20 box at (90, 60) pixels per second, reversing velocity when it touches an edge (clamp the position afterwards so it cannot stick outside); advances an <code>angle</code> by <code>dt</code> radians;</li>
+<li><b>draw:</b> clears to dark blue; draws the box; draws a line from the screen centre to centre + 80·(cos angle, sin angle);</li>
+<li>every second, sets the window title to "RustDoom – N fps".</li>
+</ol>
+<details class="solution"><summary>Reference solution – src/main.rs</summary>
+<script type="text/plain" class="code" data-file="src/main.rs">
+mod fb;
+
+use fb::{rgb, Framebuffer};
+use minifb::{Key, Scale, Window, WindowOptions};
+use std::time::{Duration, Instant};
+
+const W: usize = 320;
+const H: usize = 200;
+
+fn main() {
+    let mut window = Window::new(
+        "RustDoom",
+        W,
+        H,
+        WindowOptions { scale: Scale::X2, ..WindowOptions::default() },
+    )
+    .expect("could not open a window");
+    window.limit_update_rate(Some(Duration::from_micros(16_600)));
+
+    let mut fb = Framebuffer::new(W, H);
+    let (mut bx, mut by) = (20.0f32, 30.0f32);
+    let (mut vx, mut vy) = (90.0f32, 60.0f32); // pixels per second
+    let mut angle = 0.0f32;
+
+    let mut last = Instant::now();
+    let (mut frames, mut fps_timer) = (0u32, 0.0f32);
+
+    while window.is_open() && !window.is_key_down(Key::Escape) {
+        let now = Instant::now();
+        let dt = (now - last).as_secs_f32().min(0.05);
+        last = now;
+
+        // ---- update ----
+        bx += vx * dt;
+        by += vy * dt;
+        let (max_x, max_y) = ((W - 20) as f32, (H - 20) as f32);
+        if bx < 0.0 || bx > max_x {
+            vx = -vx;
+            bx = bx.clamp(0.0, max_x);
+        }
+        if by < 0.0 || by > max_y {
+            vy = -vy;
+            by = by.clamp(0.0, max_y);
+        }
+        angle += dt;
+
+        // ---- draw ----
+        fb.clear(rgb(20, 20, 40));
+        fb.rect(bx as i32, by as i32, 20, 20, rgb(220, 60, 60));
+        let (cx, cy) = ((W / 2) as i32, (H / 2) as i32);
+        fb.line(cx, cy, cx + (angle.cos() * 80.0) as i32, cy + (angle.sin() * 80.0) as i32, rgb(240, 240, 80));
+
+        window.update_with_buffer(&fb.pixels, W, H).expect("could not update the window");
+
+        frames += 1;
+        fps_timer += dt;
+        if fps_timer >= 1.0 {
+            window.set_title(&format!("RustDoom - {frames} fps"));
+            frames = 0;
+            fps_timer = 0.0;
+        }
+    }
+}
+</script>
+</details>
+
+<div class="box check"><span class="tag">Checkpoint</span>
+<ul class="tasks">
+<li><label><input type="checkbox" data-id="c1"> The yellow line sweeps smoothly through all directions with no gaps or broken pixels, including vertical and horizontal.</label></li>
+<li><label><input type="checkbox" data-id="c2"> The box bounces at all four edges and never sticks.</label></li>
+<li><label><input type="checkbox" data-id="c3"> The title shows about 60 fps. Change the limit to 30 fps (<code>33_300</code> µs): the box moves at the <em>same speed</em> as before. That is delta time working.</label></li>
+<li><label><input type="checkbox" data-id="c4"> Draw a rectangle at (-10, -10) with size 30×30: no crash, just a clipped corner.</label></li>
+</ul>
+</div>
+
+<h2>Exercises</h2>
+<ol>
+<li><b>Test it.</b> Add <code>#[cfg(test)] mod tests</code> at the bottom of <code>fb.rs</code> with tests: <code>set</code> out of bounds does not panic; <code>line(0,0,5,2)</code> sets exactly the pixels you predicted on paper; <code>shade(c, 0.5)</code> halves each channel. Run <code>cargo test</code>. (<a href="https://doc.rust-lang.org/book/ch11-01-writing-tests.html">Book ch. 11.1</a>)</li>
+<li><b>Draw a circle</b> with the midpoint circle algorithm (look it up on Wikipedia, then implement it from the description, not from copied code).</li>
+<li><b>Remove the <code>dt</code> clamp</b>, then drag the window around during a run. What happens to the box when you release it?</li>
+<li><b>Ownership question:</b> Why does <code>update_with_buffer(&amp;fb.pixels, W, H)</code> not move the pixels out of <code>fb</code>? What would the signature need to look like for it to take ownership?</li>
+</ol>
+
+<div class="box lesson"><span class="tag">Lesson for work</span>
+<b>Validate at the boundary, once.</b> <code>set</code> is the single gate through which every pixel passes, so out-of-range bugs elsewhere become harmless clipping instead of memory corruption or panics. The same principle applies to services: validate input at the edge, keep the core simple. And <b>time-based update</b> is the general lesson that behaviour should not depend on incidental throughput: retries with backoff, animations, rate limits all use elapsed time, not iteration counts.
+</div>
+
+<nav class="bottom"><a href="lab00-setup.html">← Lab 0</a><a href="lab02-map-player.html">Lab 2: Maps, the player, collision →</a></nav>
+</main>
+</body>
+</html>

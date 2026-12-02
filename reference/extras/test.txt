@@ -1,0 +1,8 @@
+; Test map for labs 2 and 3.   # brick   % stone   = tech   . floor   P player start
+##########
+#........#
+#.P..##..#
+#.....#..#
+#..%%....#
+#........#
+##########

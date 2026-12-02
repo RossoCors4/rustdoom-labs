@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lab 2 – Maps, the player, collision</title>
+<link rel="stylesheet" href="style.css">
+<script src="labs.js" defer></script>
+</head>
+<body>
+<nav class="top"><a href="index.html">Index</a><a href="lab01-loop-framebuffer.html">← Lab 1</a><a href="lab03-raycasting.html">Lab 3 →</a></nav>
+<main>
+<h1>Lab 2 – Maps, the player, collision</h1>
+<p class="meta">Time: about 3 hours · New Rust: <code>Result</code> with <code>String</code> errors, <code>match</code>, <code>Option</code>, tuples, closures, unit tests · New idea: data-driven levels, sliding collision</p>
+
+<div class="box goal"><span class="tag">Goal</span>
+Load a level from a text file, draw it top-down, and walk a player around it with W/A/S/D (move/strafe) and ←/→ (turn) without walking through walls, sliding along them instead of sticking.
+</div>
+
+<h2>Concepts</h2>
+
+<h3>Levels are data, not code</h3>
+<p>The world is a 2D grid of cells. Each cell is a number: <code>0</code> = empty floor, <code>1, 2, 3</code> = wall types. The grid comes from a text file, so you can make levels with a text editor. This decision, <em>engine as a generic interpreter of level data</em>, is how Doom had thousands of community levels. Lab 8 depends on it.</p>
+
+<h3>World coordinates</h3>
+<p>The player's position is a pair of <code>f32</code>: (3.5, 2.5) means "in the middle of the cell in column 3, row 2". The cell index is <code>floor(x), floor(y)</code>. We use <b>y pointing down</b> (row 0 is the top of the file), like the screen. Consequence: an angle of 0 faces east (+x), and <em>increasing</em> the angle turns <b>clockwise</b> on the map. Draw this on paper; you will need it in lab 3.</p>
+
+<h3>Direction vectors</h3>
+<p>With angle θ the <em>forward</em> vector is (cos θ, sin θ). The <em>right</em> vector, for strafing, is forward rotated by +90°, which is (−sin θ, cos θ). To move with input (f, s) where f is forward amount and s is strafe amount:
+<code>move = forward·f + right·s</code>, i.e. <code>dx = cosθ·f − sinθ·s</code>, <code>dy = sinθ·f + cosθ·s</code>. Check it with θ = 0 (facing east, "right" should be south = +y on screen). Normalise (f, s) when both are pressed, otherwise diagonal movement is √2 times faster.</p>
+
+<h3>Collision with sliding</h3>
+<p>The player is a circle of radius 0.25. A circle against a grid: approximate it by its four corner points <code>(x±r, y±r)</code>, blocked if any corner lies in a solid cell. To <em>slide</em> along walls instead of stopping dead, test the movement <b>one axis at a time</b>: first try the x move (keep it if free), then try the y move from the new x. Walking diagonally into a wall then keeps the component parallel to the wall. This simple trick is what makes first-person games feel good.</p>
+
+<h2>Tasks</h2>
+
+<h3>2.1 A level file</h3>
+<p>Create the folder <code>levels/</code> in the project root and a file <code>levels/test.txt</code>:</p>
+<script type="text/plain" class="code" data-file="levels/test.txt">
+; Test map for labs 2 and 3.   # brick   % stone   = tech   . floor   P player start
+##########
+#........#
+#.P..##..#
+#.....#..#
+#..%%....#
+#........#
+##########
+</script>
+<p>Lines beginning with <code>;</code> are comments.</p>
+
+<h3>2.2 The Level type</h3>
+<p>Create <code>src/level.rs</code> with:</p>
+<ul>
+<li><code>pub struct Level { pub name: String, pub w: usize, pub h: usize, pub cells: Vec&lt;u8&gt;, pub start: (f32, f32) }</code></li>
+<li><code>pub fn parse(name: &amp;str, text: &amp;str) -&gt; Result&lt;Level, String&gt;</code>. Skip comment lines and blank lines; width is the longest row; shorter rows are padded with wall <code>1</code>. Mapping: <code>#</code>→1, <code>%</code>→2, <code>=</code>→3, <code>.</code>→0, <code>P</code>→0 and records the start (cell centre). Any other character is an <b>error with a helpful message</b> naming the file, column and row. A map with no <code>P</code> is an error too.</li>
+<li><code>pub fn cell(&amp;self, x: i32, y: i32) -&gt; u8</code>: the cell value; anything outside the map counts as wall (1).</li>
+<li><code>pub fn is_solid(&amp;self, x: i32, y: i32) -&gt; bool</code></li>
+<li><code>pub fn blocked(&amp;self, x: f32, y: f32, r: f32) -&gt; bool</code>: the four-corner test.</li>
+<li><code>pub fn try_move(&amp;self, x, y, dx, dy, r: f32) -&gt; (f32, f32)</code>: axis-separated move, returns the new position.</li>
+</ul>
+<div class="box docs"><span class="tag">Docs</span>
+<a href="https://doc.rust-lang.org/std/primitive.f32.html#method.floor"><code>f32::floor</code></a> ·
+<a href="https://doc.rust-lang.org/std/primitive.str.html#method.lines"><code>str::lines</code></a> ·
+<a href="https://doc.rust-lang.org/std/option/enum.Option.html#method.ok_or"><code>Option::ok_or</code></a> ·
+<a href="https://doc.rust-lang.org/book/ch06-02-match.html">match</a>
+</div>
+<details><summary>Hint 1 – why <code>floor</code> and not <code>as i32</code>?</summary>
+<p><code>as i32</code> truncates towards zero: −0.5 becomes 0, but the cell is −1. <code>floor()</code> rounds down. Near the map edge with negative coordinates this matters.</p>
+</details>
+<details><summary>Hint 2 – parsing</summary>
+<p>Turn each line into <code>Vec&lt;char&gt;</code> with <code>l.chars().collect()</code>. Loop with <code>for (y, row) in rows.iter().enumerate()</code> and <code>for (x, &amp;ch) in row.iter().enumerate()</code>. In the <code>match</code>, the <code>'P'</code> arm can be a block that assigns to an <code>Option</code> and then evaluates to <code>0</code>.</p>
+</details>
+<details class="solution"><summary>Reference solution – src/level.rs (lab 2 version)</summary>
+<script type="text/plain" class="code" data-file="src/level.rs">
+//! Level data: a grid of cells loaded from an ASCII text file.
+
+pub struct Level {
+    pub name: String,
+    pub w: usize,
+    pub h: usize,
+    pub cells: Vec<u8>,
+    pub start: (f32, f32),
+}
+
+impl Level {
+    pub fn parse(name: &str, text: &str) -> Result<Level, String> {
+        let rows: Vec<Vec<char>> = text
+            .lines()
+            .filter(|l| !l.starts_with(';'))
+            .map(|l| l.trim_end().chars().collect::<Vec<char>>())
+            .filter(|r| !r.is_empty())
+            .collect();
+        if rows.is_empty() {
+            return Err(format!("{name}: level is empty"));
+        }
+        let h = rows.len();
+        let w = rows.iter().map(|r| r.len()).max().unwrap();
+        let mut cells = vec![1u8; w * h]; // short rows are padded with wall
+        let mut start = None;
+
+        for (y, row) in rows.iter().enumerate() {
+            for (x, &ch) in row.iter().enumerate() {
+                cells[y * w + x] = match ch {
+                    '#' => 1,
+                    '%' => 2,
+                    '=' => 3,
+                    '.' => 0,
+                    'P' => {
+                        start = Some((x as f32 + 0.5, y as f32 + 0.5));
+                        0
+                    }
+                    other => return Err(format!("{name}: unknown character '{other}' at column {x}, row {y}")),
+                };
+            }
+        }
+        let start = start.ok_or(format!("{name}: no player start 'P'"))?;
+        Ok(Level { name: name.to_string(), w, h, cells, start })
+    }
+
+    /// Cell value at integer coordinates. Anything outside the map counts as wall 1.
+    pub fn cell(&self, x: i32, y: i32) -> u8 {
+        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 {
+            return 1;
+        }
+        self.cells[y as usize * self.w + x as usize]
+    }
+
+    pub fn is_solid(&self, x: i32, y: i32) -> bool {
+        self.cell(x, y) != 0
+    }
+
+    /// Is a circle of radius `r` at (x, y) touching anything solid? (Approximated by its 4 corners.)
+    pub fn blocked(&self, x: f32, y: f32, r: f32) -> bool {
+        self.is_solid((x - r).floor() as i32, (y - r).floor() as i32)
+            || self.is_solid((x + r).floor() as i32, (y - r).floor() as i32)
+            || self.is_solid((x - r).floor() as i32, (y + r).floor() as i32)
+            || self.is_solid((x + r).floor() as i32, (y + r).floor() as i32)
+    }
+
+    /// Move by (dx, dy), sliding along walls by testing each axis separately.
+    pub fn try_move(&self, x: f32, y: f32, dx: f32, dy: f32, r: f32) -> (f32, f32) {
+        let mut nx = x;
+        let mut ny = y;
+        if !self.blocked(x + dx, y, r) {
+            nx = x + dx;
+        }
+        if !self.blocked(nx, y + dy, r) {
+            ny = y + dy;
+        }
+        (nx, ny)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_a_small_map() {
+        let l = Level::parse("t", "###\n#P#\n###").unwrap();
+        assert_eq!((l.w, l.h), (3, 3));
+        assert_eq!(l.start, (1.5, 1.5));
+        assert!(l.is_solid(0, 0));
+        assert!(!l.is_solid(1, 1));
+    }
+
+    #[test]
+    fn unknown_character_is_an_error() {
+        let e = Level::parse("t", "###\n#P?\n###").err().unwrap();
+        assert!(e.contains("unknown character"), "{e}");
+    }
+
+    #[test]
+    fn outside_the_map_is_solid() {
+        let l = Level::parse("t", "###\n#P#\n###").unwrap();
+        assert!(l.is_solid(-1, 1));
+        assert!(l.is_solid(1, 99));
+    }
+
+    #[test]
+    fn walls_block_but_allow_sliding() {
+        let l = Level::parse("t", "#####\n#P..#\n#####").unwrap();
+        // heading diagonally into the north wall: x may change, y must not
+        let (x, y) = l.try_move(1.5, 1.5, 0.2, -0.9, 0.25);
+        assert!(x > 1.5);
+        assert!((y - 1.5).abs() < 1e-6);
+    }
+}
+</script>
+</details>
+<p>Run <code>cargo test</code> before going further (you need <code>mod level;</code> in <code>main.rs</code> first). Add at least one test of your own that describes a behaviour you care about (for example "a ragged row is padded with wall").</p>
+
+<h3>2.3 The player</h3>
+<script type="text/plain" class="code" data-file="src/player.rs">
+pub struct Player {
+    pub x: f32,
+    pub y: f32,
+    /// Radians. 0 = facing east (+x). Increasing angle turns clockwise on the map (y points down).
+    pub angle: f32,
+}
+
+impl Player {
+    pub fn new(x: f32, y: f32) -> Player {
+        Player { x, y, angle: 0.0 }
+    }
+}
+</script>
+
+<h3>2.4 Top-down view and movement</h3>
+<p>In <code>main.rs</code> (keep your lab-1 loop and <code>dt</code>), write two functions to your own specification:</p>
+<ul>
+<li><code>fn update_player(p: &amp;mut Player, level: &amp;Level, window: &amp;Window, dt: f32)</code>: reads keys W/S (forward/back), A/D (strafe), ←/→ (turn at 2.5 rad/s), moves at 3.2 cells/s with the formulas from the Concepts section, using <code>level.try_move</code> with radius 0.25.</li>
+<li><code>fn draw_topdown(fb: &amp;mut Framebuffer, level: &amp;Level, p: &amp;Player)</code>: each cell is a 12×12-pixel square (11×11 drawn, to leave a grid line) coloured by cell type; the player is a yellow 5×5 square with a line (length ≈ 1 cell) showing the facing direction.</li>
+</ul>
+<p>Load the level with <code>std::fs::read_to_string("levels/test.txt")</code>; on error print the message and exit with <code>std::process::exit(1)</code>.</p>
+<div class="box docs"><span class="tag">Docs</span>
+<a href="https://docs.rs/minifb/latest/minifb/struct.Window.html#method.is_key_down"><code>Window::is_key_down</code></a> ·
+<a href="https://doc.rust-lang.org/std/fs/fn.read_to_string.html"><code>fs::read_to_string</code></a> ·
+<a href="https://doc.rust-lang.org/std/process/fn.exit.html"><code>process::exit</code></a>
+</div>
+<details><summary>Hint – a tidy way to read keys</summary>
+<p>A closure <code>let axis = |neg: Key, pos: Key| (w.is_key_down(pos) as i32 - w.is_key_down(neg) as i32) as f32;</code> gives −1, 0 or +1. A <code>bool</code> casts to 0 or 1.</p>
+</details>
+<details class="solution"><summary>Reference solution – additions to src/main.rs</summary>
+<script type="text/plain" class="code" data-file="src/main.rs (lab 2)">
+mod fb;
+mod level;
+mod player;
+
+use fb::{rgb, Framebuffer};
+use level::Level;
+use minifb::{Key, Scale, Window, WindowOptions};
+use player::Player;
+use std::time::{Duration, Instant};
+
+const W: usize = 320;
+const H: usize = 200;
+const TILE: i32 = 12;
+
+fn update_player(p: &mut Player, level: &Level, window: &Window, dt: f32) {
+    let axis = |neg: Key, pos: Key| (window.is_key_down(pos) as i32 - window.is_key_down(neg) as i32) as f32;
+    let (f, s, t) = (axis(Key::S, Key::W), axis(Key::A, Key::D), axis(Key::Left, Key::Right));
+
+    p.angle += t * 2.5 * dt;
+    let (dx, dy) = (p.angle.cos(), p.angle.sin());
+    let len = (f * f + s * s).sqrt().max(1.0); // normalise diagonal input
+    let (f, s) = (f / len, s / len);
+    let step = 3.2 * dt;
+    let (nx, ny) = level.try_move(p.x, p.y, (dx * f - dy * s) * step, (dy * f + dx * s) * step, 0.25);
+    p.x = nx;
+    p.y = ny;
+}
+
+fn draw_topdown(fb: &mut Framebuffer, level: &Level, p: &Player) {
+    fb.clear(rgb(10, 10, 10));
+    for y in 0..level.h as i32 {
+        for x in 0..level.w as i32 {
+            let color = match level.cell(x, y) {
+                0 => rgb(40, 40, 48),
+                1 => rgb(170, 60, 40),
+                2 => rgb(110, 110, 120),
+                3 => rgb(50, 90, 150),
+                _ => rgb(200, 160, 30),
+            };
+            fb.rect(x * TILE, y * TILE, TILE - 1, TILE - 1, color);
+        }
+    }
+    let (px, py) = ((p.x * TILE as f32) as i32, (p.y * TILE as f32) as i32);
+    fb.line(px, py, px + (p.angle.cos() * TILE as f32) as i32, py + (p.angle.sin() * TILE as f32) as i32, rgb(255, 255, 255));
+    fb.rect(px - 2, py - 2, 5, 5, rgb(255, 230, 0));
+}
+
+fn main() {
+    let text = std::fs::read_to_string("levels/test.txt").unwrap_or_else(|e| {
+        eprintln!("cannot read levels/test.txt: {e} (run from the project folder)");
+        std::process::exit(1);
+    });
+    let level = Level::parse("test", &text).unwrap_or_else(|e| {
+        eprintln!("level error: {e}");
+        std::process::exit(1);
+    });
+    let mut player = Player::new(level.start.0, level.start.1);
+
+    let mut window = Window::new(
+        "RustDoom",
+        W,
+        H,
+        WindowOptions { scale: Scale::X2, ..WindowOptions::default() },
+    )
+    .expect("could not open a window");
+    window.limit_update_rate(Some(Duration::from_micros(16_600)));
+
+    let mut fb = Framebuffer::new(W, H);
+    let mut last = Instant::now();
+
+    while window.is_open() && !window.is_key_down(Key::Escape) {
+        let now = Instant::now();
+        let dt = (now - last).as_secs_f32().min(0.05);
+        last = now;
+
+        update_player(&mut player, &level, &window, dt);
+        draw_topdown(&mut fb, &level, &player);
+        window.update_with_buffer(&fb.pixels, W, H).expect("could not update the window");
+    }
+}
+</script>
+</details>
+
+<div class="box check"><span class="tag">Checkpoint</span>
+<ul class="tasks">
+<li><label><input type="checkbox" data-id="c1"> <code>cargo test</code> passes.</label></li>
+<li><label><input type="checkbox" data-id="c2"> You see the map; the yellow player starts at column 2, row 2; the white line points right (east).</label></li>
+<li><label><input type="checkbox" data-id="c3"> <kbd>→</kbd> turns clockwise. <kbd>W</kbd> moves along the white line. <kbd>D</kbd> moves to the player's right (check at several headings).</label></li>
+<li><label><input type="checkbox" data-id="c4"> Pushing diagonally into a wall slides along it. Pushing straight into it stops you.</label></li>
+<li><label><input type="checkbox" data-id="c5"> You cannot leave the map or enter the pillar. Squeeze into a corner: no jitter, no tunnelling.</label></li>
+</ul>
+</div>
+
+<h2>Exercises</h2>
+<ol>
+<li><b>Break it on purpose:</b> make <code>try_move</code> test both axes at once (<code>blocked(x+dx, y+dy)</code>). Describe the new feel. Restore.</li>
+<li><b>Visualise the hitbox.</b> Draw the four corners used by <code>blocked</code> as red pixels. Walk into a wall corner at 45° and watch which corner is blocking.</li>
+<li><b>Tunnelling:</b> temporarily set the speed to 60 cells/s. Do you pass through walls? Why? (Hint: compare the step length to the wall thickness.) How would you fix it? (Sub-stepping: split the move into several small steps.)</li>
+<li><b>Make a second map</b>, with a room and a corridor. Load it by passing the file name as a command-line argument (<a href="https://doc.rust-lang.org/std/env/fn.args.html"><code>std::env::args</code></a>).</li>
+<li><b>Add a run key</b> (Left Shift = 1.6× speed).</li>
+</ol>
+
+<div class="box lesson"><span class="tag">Lesson for work</span>
+<b>Make bad input fail loudly with a useful message at load time</b>: "unknown character '?' at column 5, row 3" saves hours compared with a mystery crash 10 minutes into a play session. Treat every file format you invent as an API you will have to debug at 11 p.m. Also: <b>test the pure logic</b> (parsing, collision) with unit tests. The window part stays untested and tiny, and the logic can be checked in milliseconds.
+</div>
+
+<nav class="bottom"><a href="lab01-loop-framebuffer.html">← Lab 1</a><a href="lab03-raycasting.html">Lab 3: Raycasting →</a></nav>
+</main>
+</body>
+</html>

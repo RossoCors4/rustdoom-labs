@@ -1,0 +1,554 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lab 6 – Combat: shooting, AI, HUD</title>
+<link rel="stylesheet" href="style.css">
+<script src="labs.js" defer></script>
+</head>
+<body>
+<nav class="top"><a href="index.html">Index</a><a href="lab05-sprites.html">← Lab 5</a><a href="lab07-doors-levels.html">Lab 7 →</a></nav>
+<main>
+<h1>Lab 6 – Combat: shooting, AI, HUD</h1>
+<p class="meta">Time: 4–5 hours · New Rust: struct field borrowing, <code>retain</code>, <code>Option::map_or</code>, derive <code>Default</code>, bit-pattern constants · New idea: game state, hitscan, line of sight, state machines, a bitmap font</p>
+
+<div class="box goal"><span class="tag">Goal</span>
+A playable arena. The player has health and ammo and can shoot (<kbd>Space</kbd>); monsters notice you, chase you and hurt you; you can kill them; health and ammo pickups work; a status bar and a gun are drawn; you can die and restart (<kbd>R</kbd>). Game rules live in a new <code>game.rs</code> that knows nothing about windows or keys.
+</div>
+
+<h2>Concepts</h2>
+
+<h3>1. Separate the rules from the machine</h3>
+<p>Until now <code>main.rs</code> did everything. Create a <code>Game</code> struct that owns the world state (level, player, entities, mode) and has <code>update(&amp;mut self, input: &amp;Input, dt: f32)</code>. <code>Input</code> is a plain struct of numbers and bools: "forward = 1.0, fire = true". <code>main</code> translates keys into an <code>Input</code>; the game only sees <code>Input</code>. Benefits: the rules can be unit-tested without a window (you will), and replays/demos become possible: record the inputs, play them back (Doom's demo files are exactly this; see lab 9).</p>
+
+<h3>2. Hitscan shooting</h3>
+<p>The simplest weapon model: bullets arrive instantly. When the player fires:</p>
+<ol>
+<li>Cast a ray along the view direction (<code>cast_ray</code> from lab 3) to find the wall distance <code>wall</code> ahead.</li>
+<li>For each living enemy compute <code>depth</code> and <code>lateral</code> exactly as in lab 5. The enemy is "in the line of fire" if <code>0 &lt; depth &lt; wall</code> and <code>|lateral| &lt; 0.3</code> (a hit zone slightly narrower than the sprite).</li>
+<li>Of those, take the closest and damage it: 25 points per shot; enemies have 60 health, so 3 shots.</li>
+</ol>
+<p>Doom's pistol worked just like this (with a random spread). Impulse: <code>fire_cooldown</code> prevents firing every frame; <code>muzzle</code> is a short timer for the flash graphic.</p>
+
+<h3>3. Enemy AI as a state machine</h3>
+<p>Every enemy is in one of a few states, and each frame we decide what to do based on the state and what it senses:</p>
+<table>
+<tr><th>State</th><th>Behaviour</th><th>Leaves state when</th></tr>
+<tr><td>Idle</td><td>Stands still.</td><td>It sees the player (line of sight within 10 cells) or is shot: becomes <b>Alerted</b>.</td></tr>
+<tr><td>Alerted</td><td>Walks toward the player at 1.4 cells/s, sliding around walls via <code>try_move</code>; stops at 1.2 cells distance. If it has line of sight, is within 6 cells and its cooldown is over, it attacks: 60% chance to hit for 5–10 damage, then waits 1.2 s.</td><td>It dies.</td></tr>
+<tr><td>Dead</td><td>Corpse sprite; no logic.</td><td>—</td></tr>
+</table>
+<p>We store the state in two fields: <code>health &lt;= 0</code> means dead; <code>alerted</code> is the idle/alerted flag. For a richer AI (Doom's has "see", "chase", "melee", "missile", "pain" and "die" states) you would use an <code>enum State</code>. That is exercise 2.</p>
+<p><b>Line of sight</b> reuses the raycaster: cast a ray from the monster towards the player; if the first wall is farther than the player, nothing is in the way. The same code that draws the world now provides AI senses: nothing new to write.</p>
+
+<h3>4. A tiny random number generator</h3>
+<p>We avoid a dependency with an <em>xorshift32</em> generator: three shifts and xors on a <code>u32</code> state. It is deterministic given the seed, which is what you want for reproducible tests and, later, replays. (Doom itself uses a 256-entry table of fixed numbers: "M_Random".) Read about <a href="https://en.wikipedia.org/wiki/Xorshift">xorshift</a> on Wikipedia.</p>
+
+<h3>5. Borrowing, concretely</h3>
+<p>This lab is where the borrow checker starts to bite. The rule: you may have many shared references <em>or</em> one mutable reference to a value at a time. But Rust is field-aware inside a function: with <code>for e in self.entities.iter_mut() { ... self.level.cast(...) ... self.rng.next() ... }</code> you have a mutable borrow of the <em>field</em> <code>self.entities</code> and shared/mutable use of <em>other fields</em>, which is fine. What you cannot do is call a <em>method</em> <code>self.something()</code> inside that loop if it takes <code>&amp;self</code> or <code>&amp;mut self</code>, because the method borrows all of <code>self</code>. That is why the enemy-update code accesses fields directly. When the compiler complains (E0499, E0502), the fix is usually "copy out the few numbers you need first" or "restructure so the borrows do not overlap". Re-read <a href="https://doc.rust-lang.org/book/ch04-02-references-and-borrowing.html">Book 4.2</a>.</p>
+
+<h3>6. A bitmap font for the HUD</h3>
+<p>We need to display health and ammo. A 3×5 digit font fits in five 3-bit numbers per digit (row by row; bit 2 is the left pixel). Draw each set bit as a <code>scale × scale</code> square. For the letter-based messages we use the window title (to avoid designing an entire font). A full font is an exercise.</p>
+
+<h2>Tasks</h2>
+
+<h3>6.1 Update the player and framebuffer</h3>
+<script type="text/plain" class="code" data-file="src/player.rs">
+pub struct Player {
+    pub x: f32,
+    pub y: f32,
+    /// Radians. 0 = facing east (+x), increasing angle turns clockwise on the map (y points down).
+    pub angle: f32,
+    pub health: i32,
+    pub ammo: i32,
+}
+
+impl Player {
+    /// Position is set by the game when a level starts.
+    pub fn new() -> Player {
+        Player { x: 0.0, y: 0.0, angle: 0.0, health: 100, ammo: 30 }
+    }
+}
+</script>
+<p>Add <code>#[derive(Clone)]</code> to <code>Level</code> (the game keeps a pristine copy to restore on restart). Add a method to <code>Framebuffer</code> that blends the whole screen towards a colour; you will use it for the red damage flash:</p>
+<p><code>pub fn tint(&amp;mut self, r: u8, g: u8, b: u8, a: f32)</code>: for every pixel, <code>channel = channel + (target − channel) · a</code> with <code>a</code> clamped to 0..1.</p>
+<details class="solution"><summary>Reference solution – Framebuffer::tint</summary>
+<script type="text/plain" class="code" data-file="src/fb.rs (inside impl Framebuffer)">
+    /// Blend the whole screen towards a colour. `a` is 0.0 (no effect) to 1.0 (solid colour).
+    pub fn tint(&mut self, r: u8, g: u8, b: u8, a: f32) {
+        let a = a.clamp(0.0, 1.0);
+        for p in self.pixels.iter_mut() {
+            let pr = ((*p >> 16) & 0xFF) as f32;
+            let pg = ((*p >> 8) & 0xFF) as f32;
+            let pb = (*p & 0xFF) as f32;
+            *p = rgb(
+                (pr + (r as f32 - pr) * a) as u8,
+                (pg + (g as f32 - pg) * a) as u8,
+                (pb + (b as f32 - pb) * a) as u8,
+            );
+        }
+    }
+</script>
+</details>
+
+<h3>6.2 <code>src/game.rs</code></h3>
+<p>Write the module to this specification (this is the biggest piece of code so far; do it in the order listed, compiling in between):</p>
+<ol>
+<li><code>Input</code> (<code>#[derive(Default, Clone, Copy)]</code>): <code>forward, strafe, turn: f32</code>; <code>fire, restart: bool</code>.</li>
+<li><code>enum Mode { Playing, Dead }</code> (derive <code>PartialEq, Eq, Clone, Copy</code>).</li>
+<li><code>struct Rng(u32)</code> with <code>next(&amp;mut self) -&gt; u32</code> (xorshift32: <code>x ^= x &lt;&lt; 13; x ^= x &gt;&gt; 17; x ^= x &lt;&lt; 5;</code>) and <code>chance(&amp;mut self, p: f32) -&gt; bool</code>.</li>
+<li><code>pub struct Game { original: Level, pub level: Level, pub player: Player, pub entities: Vec&lt;Entity&gt;, pub mode: Mode, fire_cooldown: f32, pub muzzle: f32, pub hurt: f32, rng: Rng }</code>.</li>
+<li><code>Game::new(level: Level)</code> and a private <code>restart()</code>: restore the level from <code>original</code>, create a fresh player at the level's start, spawn entities from <code>level.spawns</code>, reset timers, set the mode to <code>Playing</code>.</li>
+<li><code>update(&amp;mut self, input, dt)</code>: if dead, only listen for <code>input.restart</code>. Otherwise tick down the three timers (<code>fire_cooldown</code>, <code>muzzle</code>, <code>hurt</code>), call <code>player_update</code>, <code>enemies_update</code>, <code>pickups_update</code>, then switch to <code>Dead</code> if health ≤ 0.</li>
+<li><code>player_update</code>: movement exactly as in lab 2 (use <code>self.level.try_move</code>), turning at 2.5 rad/s, then the fire logic from concept 2: costs 1 ammo, sets <code>fire_cooldown = 0.35</code> and <code>muzzle = 0.08</code>.</li>
+<li><code>enemies_update</code>: the table from concept 3. Access fields directly (concept 5).</li>
+<li><code>pickups_update</code>: use <code>self.entities.retain(|e| ...)</code>: within 0.6 cells (compare squared distance with 0.36) a <em>Health</em> pickup adds 25 up to a max of 100 and is only consumed if health is below 100; an <em>Ammo</em> pickup adds 10. Return <code>false</code> from the closure to remove the entity. <code>Exit</code> does nothing yet.</li>
+<li><code>pub fn title(&amp;self) -&gt; String</code> returning "RustDoom - name - HP n - AMMO n" while playing and "YOU DIED - press R" when dead.</li>
+</ol>
+<details><summary>Hint 1 – constructing <code>Game</code> with a clone</summary>
+<p>In a struct literal the fields are evaluated in the order written. Write <code>original: level.clone(), level,</code> in that order so <code>level</code> is cloned <em>before</em> it is moved.</p>
+</details>
+<details><summary>Hint 2 – the retain closure</summary>
+<p>Take <code>let p = &amp;mut self.player;</code> before calling <code>self.entities.retain(|e| {...})</code>. The closure may change <code>p.health</code> because borrowing two different fields of <code>self</code> is allowed. Use a <code>match e.kind</code> with <em>guards</em>: <code>Kind::Ammo if d2 &lt; 0.36 =&gt; {...; false}</code>, and <code>_ =&gt; true</code> as the fall-through (keep).</p>
+</details>
+<details><summary>Hint 3 – the enemy loop</summary>
+<p>Inside <code>for e in self.entities.iter_mut()</code>: compute the vector to the player, its length (use <code>.max(0.001)</code> so you never divide by zero), the unit vector, then line of sight with <code>cast_ray(&amp;self.level, e.x, e.y, ux, uy).map_or(true, |h| h.dist &gt; dist)</code> (no wall at all counts as "can see"). Damage: <code>self.player.health -= 5 + (self.rng.next() % 6) as i32;</code>.</p>
+</details>
+<details class="solution"><summary>Reference solution – src/game.rs (lab 6 version)</summary>
+<script type="text/plain" class="code" data-file="src/game.rs">
+//! Game rules: player movement, shooting, monster AI, pickups.
+
+use crate::entity::{Entity, Kind};
+use crate::level::Level;
+use crate::player::Player;
+use crate::render::cast_ray;
+
+/// What the player wants to do this frame. Keeping this separate from the window library
+/// means the game logic never needs to know about keyboards.
+#[derive(Default, Clone, Copy)]
+pub struct Input {
+    pub forward: f32, // -1..1
+    pub strafe: f32,  // -1..1
+    pub turn: f32,    // -1..1
+    pub fire: bool,
+    pub restart: bool,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub enum Mode {
+    Playing,
+    Dead,
+}
+
+/// xorshift32: tiny deterministic random number generator.
+struct Rng(u32);
+
+impl Rng {
+    fn next(&mut self) -> u32 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.0 = x;
+        x
+    }
+
+    fn chance(&mut self, p: f32) -> bool {
+        ((self.next() % 1000) as f32 / 1000.0) < p
+    }
+}
+
+pub struct Game {
+    original: Level,
+    pub level: Level,
+    pub player: Player,
+    pub entities: Vec<Entity>,
+    pub mode: Mode,
+    fire_cooldown: f32,
+    pub muzzle: f32,
+    pub hurt: f32,
+    rng: Rng,
+}
+
+impl Game {
+    pub fn new(level: Level) -> Game {
+        let mut g = Game {
+            original: level.clone(),
+            level,
+            player: Player::new(),
+            entities: Vec::new(),
+            mode: Mode::Playing,
+            fire_cooldown: 0.0,
+            muzzle: 0.0,
+            hurt: 0.0,
+            rng: Rng(0x2545_F491),
+        };
+        g.restart();
+        g
+    }
+
+    fn restart(&mut self) {
+        self.level = self.original.clone();
+        self.player = Player::new();
+        self.player.x = self.level.start.0;
+        self.player.y = self.level.start.1;
+        self.entities = self.level.spawns.iter().map(|&(k, x, y)| Entity::new(k, x, y)).collect();
+        self.fire_cooldown = 0.0;
+        self.muzzle = 0.0;
+        self.hurt = 0.0;
+        self.mode = Mode::Playing;
+    }
+
+    pub fn title(&self) -> String {
+        match self.mode {
+            Mode::Playing => format!(
+                "RustDoom - {} - HP {} - AMMO {}",
+                self.level.name, self.player.health, self.player.ammo
+            ),
+            Mode::Dead => "YOU DIED - press R to retry".to_string(),
+        }
+    }
+
+    pub fn update(&mut self, input: &Input, dt: f32) {
+        if self.mode == Mode::Dead {
+            if input.restart {
+                self.restart();
+            }
+            return;
+        }
+
+        self.fire_cooldown = (self.fire_cooldown - dt).max(0.0);
+        self.muzzle = (self.muzzle - dt).max(0.0);
+        self.hurt = (self.hurt - dt).max(0.0);
+
+        self.player_update(input, dt);
+        self.enemies_update(dt);
+        self.pickups_update();
+
+        if self.player.health <= 0 {
+            self.mode = Mode::Dead;
+        }
+    }
+
+    fn player_update(&mut self, input: &Input, dt: f32) {
+        let p = &mut self.player;
+        p.angle += input.turn * 2.5 * dt;
+        let (dx, dy) = (p.angle.cos(), p.angle.sin());
+
+        // normalise so moving diagonally is not faster
+        let len = (input.forward * input.forward + input.strafe * input.strafe).sqrt().max(1.0);
+        let (f, s) = (input.forward / len, input.strafe / len);
+        let step = 3.2 * dt;
+        let (nx, ny) = self.level.try_move(p.x, p.y, (dx * f - dy * s) * step, (dy * f + dx * s) * step, 0.25);
+        p.x = nx;
+        p.y = ny;
+
+        // fire: hitscan, the shot arrives instantly
+        if input.fire && self.fire_cooldown <= 0.0 && p.ammo > 0 {
+            p.ammo -= 1;
+            self.fire_cooldown = 0.35;
+            self.muzzle = 0.08;
+            let wall = cast_ray(&self.level, p.x, p.y, dx, dy).map_or(f32::MAX, |h| h.dist);
+            let mut best: Option<(f32, usize)> = None;
+            for (i, e) in self.entities.iter().enumerate() {
+                if e.kind != Kind::Enemy || e.health <= 0 {
+                    continue;
+                }
+                let (rx, ry) = (e.x - p.x, e.y - p.y);
+                let depth = rx * dx + ry * dy;
+                let lateral = -rx * dy + ry * dx;
+                if depth > 0.0 && depth < wall && lateral.abs() < 0.3 && best.map_or(true, |b| depth < b.0) {
+                    best = Some((depth, i));
+                }
+            }
+            if let Some((_, i)) = best {
+                self.entities[i].health -= 25;
+                self.entities[i].alerted = true;
+            }
+        }
+    }
+
+    fn enemies_update(&mut self, dt: f32) {
+        for e in self.entities.iter_mut() {
+            if e.kind != Kind::Enemy || e.health <= 0 {
+                continue;
+            }
+            e.cooldown -= dt;
+            let (rx, ry) = (self.player.x - e.x, self.player.y - e.y);
+            let dist = (rx * rx + ry * ry).sqrt().max(0.001);
+            let (ux, uy) = (rx / dist, ry / dist);
+            let sees_player = dist < 10.0 && cast_ray(&self.level, e.x, e.y, ux, uy).map_or(true, |h| h.dist > dist);
+            if sees_player {
+                e.alerted = true;
+            }
+            if !e.alerted {
+                continue;
+            }
+            if dist > 1.2 {
+                let step = 1.4 * dt;
+                let (nx, ny) = self.level.try_move(e.x, e.y, ux * step, uy * step, 0.25);
+                e.x = nx;
+                e.y = ny;
+            }
+            if sees_player && dist < 6.0 && e.cooldown <= 0.0 {
+                e.cooldown = 1.2;
+                if self.rng.chance(0.6) {
+                    self.player.health -= 5 + (self.rng.next() % 6) as i32;
+                    self.hurt = 0.2;
+                }
+            }
+        }
+    }
+
+    fn pickups_update(&mut self) {
+        let p = &mut self.player;
+        self.entities.retain(|e| {
+            let d2 = (e.x - p.x).powi(2) + (e.y - p.y).powi(2);
+            match e.kind {
+                Kind::Health if d2 < 0.36 && p.health < 100 => {
+                    p.health = (p.health + 25).min(100);
+                    false
+                }
+                Kind::Ammo if d2 < 0.36 => {
+                    p.ammo += 10;
+                    false
+                }
+                _ => true,
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game(map: &str) -> Game {
+        Game::new(Level::parse("t", map).unwrap())
+    }
+
+    fn fire() -> Input {
+        Input { fire: true, ..Input::default() }
+    }
+
+    #[test]
+    fn shooting_hurts_the_enemy_in_front() {
+        let mut g = game("#######\n#P.E..#\n#######");
+        g.update(&fire(), 0.016);
+        assert_eq!(g.player.ammo, 29);
+        let e = g.entities.iter().find(|e| e.kind == Kind::Enemy).unwrap();
+        assert_eq!(e.health, 35);
+    }
+
+    #[test]
+    fn walls_block_shots() {
+        let mut g = game("#######\n#P#E..#\n#######");
+        g.update(&fire(), 0.016);
+        let e = g.entities.iter().find(|e| e.kind == Kind::Enemy).unwrap();
+        assert_eq!(e.health, 60);
+    }
+
+    #[test]
+    fn walking_over_ammo_picks_it_up() {
+        let mut g = game("#######\n#Pa...#\n#######");
+        let go = Input { forward: 1.0, ..Input::default() };
+        for _ in 0..30 {
+            g.update(&go, 0.016);
+        }
+        assert_eq!(g.player.ammo, 40);
+        assert!(g.entities.iter().all(|e| e.kind != Kind::Ammo));
+    }
+}
+</script>
+</details>
+
+<h3>6.3 <code>src/hud.rs</code></h3>
+<p>Write <code>pub fn draw_number(fb, n: i32, x: i32, y: i32, scale: i32, c: u32)</code> using a <code>const DIGITS: [[u8; 5]; 10]</code> and <code>pub fn draw(fb: &amp;mut Framebuffer, g: &amp;Game)</code> that draws: the gun (two or three dark grey rectangles at the bottom centre, plus a yellow flash rectangle while <code>g.muzzle &gt; 0</code>); a 3-pixel crosshair; a 16-pixel status bar with health (red digits, left) and ammo (yellow digits, right); a red tint proportional to <code>g.hurt</code>; and a stronger dark-red tint when dead.</p>
+<details><summary>Hint – drawing a digit</summary>
+<p>For each of the 5 rows <code>(ry, &amp;row)</code> and each of the 3 bits (<code>bit</code> = 0, 1, 2 from the left), the pixel is set if <code>row &amp; (1 &lt;&lt; (2 − bit)) != 0</code>. In Rust <code>&amp;</code> binds more tightly than <code>!=</code>, unlike in C. Pixel position: <code>x + bit·scale</code>, <code>y + ry·scale</code>. Advance <code>4·scale</code> per digit (3 pixels + 1 gap).</p>
+</details>
+<details class="solution"><summary>Reference solution – src/hud.rs (lab 6 version)</summary>
+<script type="text/plain" class="code" data-file="src/hud.rs">
+//! Heads-up display: gun, crosshair, status bar and screen tints.
+
+use crate::fb::{rgb, Framebuffer};
+use crate::game::{Game, Mode};
+
+/// 3x5 pixel digits. Each row is 3 bits, left-most pixel is the highest bit.
+const DIGITS: [[u8; 5]; 10] = [
+    [0b111, 0b101, 0b101, 0b101, 0b111],
+    [0b010, 0b110, 0b010, 0b010, 0b111],
+    [0b111, 0b001, 0b111, 0b100, 0b111],
+    [0b111, 0b001, 0b111, 0b001, 0b111],
+    [0b101, 0b101, 0b111, 0b001, 0b001],
+    [0b111, 0b100, 0b111, 0b001, 0b111],
+    [0b111, 0b100, 0b111, 0b101, 0b111],
+    [0b111, 0b001, 0b001, 0b001, 0b001],
+    [0b111, 0b101, 0b111, 0b101, 0b111],
+    [0b111, 0b101, 0b111, 0b001, 0b111],
+];
+
+pub fn draw_number(fb: &mut Framebuffer, n: i32, x: i32, y: i32, scale: i32, c: u32) {
+    let mut cx = x;
+    for ch in n.max(0).to_string().chars() {
+        let d = ch.to_digit(10).unwrap() as usize;
+        for (ry, &row) in DIGITS[d].iter().enumerate() {
+            for bit in 0..3 {
+                if row & (1u8 << (2 - bit)) != 0 {
+                    fb.rect(cx + bit * scale, y + ry as i32 * scale, scale, scale, c);
+                }
+            }
+        }
+        cx += 4 * scale;
+    }
+}
+
+pub fn draw(fb: &mut Framebuffer, g: &Game) {
+    let (w, h) = (fb.w as i32, fb.h as i32);
+
+    // gun
+    fb.rect(w / 2 - 5, h - 56, 10, 40, rgb(75, 75, 80));
+    fb.rect(w / 2 - 14, h - 30, 28, 14, rgb(50, 50, 55));
+    if g.muzzle > 0.0 {
+        fb.rect(w / 2 - 8, h - 70, 16, 14, rgb(255, 220, 80));
+    }
+    // crosshair
+    fb.rect(w / 2 - 1, h / 2 - 1, 3, 3, rgb(255, 255, 255));
+
+    // status bar
+    fb.rect(0, h - 16, w, 16, rgb(30, 30, 30));
+    draw_number(fb, g.player.health, 8, h - 13, 2, rgb(220, 40, 40));
+    draw_number(fb, g.player.ammo, w - 50, h - 13, 2, rgb(240, 200, 40));
+
+    if g.hurt > 0.0 {
+        fb.tint(255, 0, 0, 0.5 * (g.hurt / 0.2));
+    }
+    if g.mode == Mode::Dead {
+        fb.tint(150, 0, 0, 0.6);
+    }
+}
+</script>
+</details>
+
+<h3>6.4 Rewire <code>main.rs</code></h3>
+<p>Declare the new modules (<code>game</code>, <code>hud</code>). Replace the player/entity handling in <code>main</code> by <code>let mut game = Game::new(level);</code>. Write <code>fn read_input(w: &amp;Window) -&gt; Input</code> (W/S forward, A/D strafe, ←/→ turn, <kbd>Space</kbd> fire; <kbd>R</kbd> restart via <code>is_key_pressed(Key::R, KeyRepeat::No)</code>). In the loop: <code>game.update(&amp;input, dt)</code>, then render world, sprites, HUD (<code>hud::draw(&amp;mut fb, &amp;game)</code>); update the window title when <code>game.title()</code> has changed. Keep the Tab top-down view for debugging if you like (it can use <code>game.level</code>, <code>game.player</code>, <code>game.entities</code>). Delete <code>update_player</code> from <code>main.rs</code>: the logic now lives in <code>Game</code>.</p>
+<details class="solution"><summary>Reference solution – the changed parts of src/main.rs</summary>
+<script type="text/plain" class="code" data-file="src/main.rs (lab 6)">
+mod entity;
+mod fb;
+mod game;
+mod hud;
+mod level;
+mod player;
+mod render;
+mod textures;
+
+use fb::Framebuffer;
+use game::{Game, Input};
+use level::Level;
+use minifb::{Key, KeyRepeat, Scale, Window, WindowOptions};
+use std::time::{Duration, Instant};
+use textures::Textures;
+
+const W: usize = 320;
+const H: usize = 200;
+
+fn read_input(w: &Window) -> Input {
+    let axis = |neg: Key, pos: Key| (w.is_key_down(pos) as i32 - w.is_key_down(neg) as i32) as f32;
+    Input {
+        forward: axis(Key::S, Key::W),
+        strafe: axis(Key::A, Key::D),
+        turn: axis(Key::Left, Key::Right),
+        fire: w.is_key_down(Key::Space),
+        restart: w.is_key_pressed(Key::R, KeyRepeat::No),
+    }
+}
+
+fn main() {
+    let text = std::fs::read_to_string("levels/arena.txt").unwrap_or_else(|e| {
+        eprintln!("cannot read levels/arena.txt: {e} (run from the project folder)");
+        std::process::exit(1);
+    });
+    let level = Level::parse("arena", &text).unwrap_or_else(|e| {
+        eprintln!("level error: {e}");
+        std::process::exit(1);
+    });
+
+    let mut window = Window::new(
+        "RustDoom",
+        W,
+        H,
+        WindowOptions { scale: Scale::X2, ..WindowOptions::default() },
+    )
+    .expect("could not open a window");
+    window.limit_update_rate(Some(Duration::from_micros(16_600)));
+
+    let textures = Textures::new();
+    let mut fb = Framebuffer::new(W, H);
+    let mut zbuf = vec![0.0f32; W];
+    let mut game = Game::new(level);
+    let mut title = String::new();
+    let mut last = Instant::now();
+
+    while window.is_open() && !window.is_key_down(Key::Escape) {
+        let now = Instant::now();
+        let dt = (now - last).as_secs_f32().min(0.05);
+        last = now;
+
+        game.update(&read_input(&window), dt);
+
+        render::render_world(&mut fb, &game.level, &textures, &game.player, &mut zbuf);
+        render::render_sprites(&mut fb, &textures, &game.player, &game.entities, &zbuf);
+        hud::draw(&mut fb, &game);
+
+        let t = game.title();
+        if t != title {
+            window.set_title(&t);
+            title = t;
+        }
+        window.update_with_buffer(&fb.pixels, W, H).expect("could not update the window");
+    }
+}
+</script>
+</details>
+
+<div class="box check"><span class="tag">Checkpoint</span>
+<ul class="tasks">
+<li><label><input type="checkbox" data-id="c1"> <code>cargo test</code>: the three game tests pass.</label></li>
+<li><label><input type="checkbox" data-id="c2"> Shooting a monster three times kills it; it becomes a flat corpse. A shot at a monster behind the pillar does nothing.</label></li>
+<li><label><input type="checkbox" data-id="c3"> Monsters stay put until they see you, then approach, stop near you and the screen flashes red when they hit.</label></li>
+<li><label><input type="checkbox" data-id="c4"> Ammo drops to 0 and you stop firing. Pick up the ammo box and fire again. Health pack heals but is not consumed at 100.</label></li>
+<li><label><input type="checkbox" data-id="c5"> Dying shows a red screen and the title tells you to press <kbd>R</kbd>; <kbd>R</kbd> restores the level (monsters and pickups are back).</label></li>
+</ul>
+</div>
+
+<div class="box warn"><span class="tag">Common bugs</span>
+<ul>
+<li><b>Compile errors E0499/E0502 in <code>enemies_update</code>:</b> you called a method on <code>self</code> inside the loop, or used <code>self.entities</code> while iterating. Access the fields directly; copy values you need into locals.</li>
+<li><b>Monsters walk through walls or each other's corpses:</b> they should use <code>try_move</code> (walls). Walking through each other is acceptable for now. What would you need to prevent it?</li>
+<li><b>NaN positions (sprites vanish after a monster reaches you):</b> division by <code>dist == 0</code>.</li>
+<li><b>Shots hit through walls:</b> comparing <code>depth</code> to the wrong variable, or ignoring the wall distance entirely.</li>
+<li><b>Game freezes after death:</b> your early <code>return</code> for the dead mode also skips reading <code>restart</code>.</li>
+</ul>
+</div>
+
+<h2>Exercises</h2>
+<ol>
+<li><b>Balance.</b> The numbers (3 shots, 60% hit, 5–10 damage, 100 health, 30 ammo) decide whether the arena is fun. Play it ten times. Change one number and write down how the experience changed. Which is the most sensitive?</li>
+<li><b>Real states.</b> Replace <code>alerted: bool</code> with <code>enum State { Idle, Chase, Attack, Pain(f32), Dead }</code>. Write down the transitions as a table first. Add a "pain" state, in which a monster that was hit stops for 0.2 s. Does this make the pistol feel better?</li>
+<li><b>Visible hit feedback.</b> Make the monster sprite flash white for 0.1 s when hit. Where must the flash timer live, and who decrements it?</li>
+<li><b>Projectiles.</b> Make some monsters shoot slow fireballs (entities with velocity) instead of hitscan. You need a new <code>Kind</code>, movement per frame, a collision test against walls and the player, and removal when done.</li>
+<li><b>Monster infighting.</b> In Doom, a monster that is hit by another monster's attack turns on it. Which parts of the code would you change?</li>
+<li><b>Test the AI.</b> Write a test with a monster 5 cells from the player behind a wall: after 10 seconds of simulated time (<code>dt = 0.016</code> in a loop) has it stayed idle? Remove the wall; has it come close?</li>
+<li><b>Full font.</b> Add letters, and draw "YOU DIED" on screen. Find a way to store a font compactly. (Doom's font is graphics in the WAD; you could also use a 5×7 ASCII table.)</li>
+</ol>
+
+<div class="box lesson"><span class="tag">Lesson for work</span>
+<b>State machines make behaviour explicit and testable.</b> Order processing, connection handling, retry logic and UI flows all become easier when you list states, events and transitions in a table <em>before</em> writing code, and each transition is a few lines. The second lesson is the <b>input/state/update split</b>: <code>update(state, input, dt)</code> with no hidden access to the outside world is easy to test, easy to replay for a bug report and easy to port. It is the same idea as pure functions and "functional core, imperative shell". And the third: the <em>numbers</em> in the rules (damage, cooldown) are data; keep them easy to find and to change, because tuning is most of the work.
+</div>
+
+<nav class="bottom"><a href="lab05-sprites.html">← Lab 5</a><a href="lab07-doors-levels.html">Lab 7: Doors, exit and multiple levels →</a></nav>
+</main>
+</body>
+</html>

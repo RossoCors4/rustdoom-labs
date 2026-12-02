@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Build a Doom-like in Rust – lab series</title>
+<link rel="stylesheet" href="style.css">
+<script src="labs.js" defer></script>
+</head>
+<body>
+<nav class="top"><a href="index.html">Index</a><a href="lab00-setup.html">Start: Lab 0 →</a><a href="appendix.html">Appendix</a></nav>
+<main>
+<h1>Build a Doom-like in Rust</h1>
+<p class="meta">A self-study lab series · 10 labs · written to be followed offline, without an AI assistant</p>
+
+<div class="box goal"><span class="tag">End result</span>
+A software-rendered, first-person shooter in the spirit of Doom: textured walls, floors and ceilings, sprites for monsters and pickups, hitscan shooting, monster AI, sliding doors, a HUD, <b>two levels</b>, and a level format that lets you <b>make level 3, 4, 5… on your own</b> by dropping a text file into a folder. Everything is drawn pixel by pixel by your own code into an array; the only library is a tiny one that shows that array in a window.
+</div>
+
+<h2>Read this first</h2>
+
+<div class="box warn"><span class="tag">Honest status of the code</span>
+These labs were written in an environment <b>without a Rust toolchain</b>, so the reference code has <b>not been compiled or run</b> by its author. What was verified: the two level files were checked with a script (equal row lengths, no leaks, exit and all monsters reachable), and the algorithms were desk-checked, including the unit tests in lab 3 and lab 7. What was <em>not</em> verified: that every snippet compiles with your compiler and minifb version.
+<br><br>
+Expect the occasional typo or API drift. That is not a disaster for this series: finding it is exactly the skill you want to keep sharp. The compiler error is your guide, <a href="appendix.html#errors">the appendix</a> shows how to read it, and the final project lives in <code>reference/</code> to compare against. If you find a bug, fix it in the page and write a note: you are now maintaining the course.
+</div>
+
+<div class="box concept"><span class="tag">Is this really "like Doom"?</span>
+Strictly speaking, no. Doom is <em>not</em> a grid raycaster. That is Wolfenstein 3D, Doom's predecessor. Doom uses arbitrary 2D line segments grouped into <em>sectors</em> with different floor and ceiling heights, drawn with a precomputed <em>BSP tree</em>. A grid raycaster is far simpler, and it gives you the same experience from the player's chair: a 320×200 low-resolution first-person view, textured walls and floors, billboard monsters, doors, pickups. Labs 0–8 build that. Lab 9 then opens up what real Doom does differently and why, and ends with a guided project that reads a real Doom level file (a WAD) and draws it with the code you wrote. That is the bridge from "Doom-like" to "Doom".
+</div>
+
+<h2>How the labs are designed</h2>
+<p>You said you worry about AI eroding your skills, and that you will not have an assistant at home. So every lab is built to be completed with the page, the Rust documentation and a pencil:</p>
+<ul>
+<li><b>Goal and checkpoint.</b> You always know what "done" looks like and how to check it (a picture, a test, a number).</li>
+<li><b>Concepts first.</b> The maths and ideas are explained before code, with derivations you can redo on paper.</li>
+<li><b>Tasks written as specifications</b>: names, signatures, behaviour. You write the code.</li>
+<li><b>Hints in layers</b> (folded). Open one at a time.</li>
+<li><b>Reference solution</b> (folded, in red). Compare <em>after</em> your attempt, or when you have been stuck for 30 minutes.</li>
+<li><b>Docs links</b> to the exact documentation pages where applicable.</li>
+<li><b>Lesson for work</b> (purple boxes): what the technique teaches that transfers to everyday engineering.</li>
+</ul>
+
+<div class="box lesson"><span class="tag">Working rules that protect your skills</span>
+<ol>
+<li><b>Type, don't paste.</b> Copy buttons exist for convenience, but typing forces you to read every token.</li>
+<li><b>Try for 20–30 minutes before opening a solution.</b> Struggle is where the learning happens. Write down what you expected and what you saw.</li>
+<li><b>After peeking, close the page and write it again from memory.</b></li>
+<li><b>Commit after every lab</b> (<code>git tag lab3</code>). A broken experiment is then one <code>git checkout</code> away.</li>
+<li><b>Keep a notebook</b> (paper is fine). Draw the diagrams yourself. The ray diagram in lab 3 is worth ten re-readings.</li>
+<li><b>Do the exercises you find boring last, not never.</b> The "break it on purpose" ones teach the most.</li>
+</ol>
+</div>
+
+<h2>The labs</h2>
+<table>
+<tr><th>#</th><th>Lab</th><th>You end up with</th><th>Time</th><th>Key ideas</th></tr>
+<tr><td>0</td><td><a href="lab00-setup.html">Setup and the first window</a></td><td>A window showing pixels you computed</td><td>1 h</td><td>cargo, crates, pixel buffers, colour packing</td></tr>
+<tr><td>1</td><td><a href="lab01-loop-framebuffer.html">Game loop and framebuffer</a></td><td>A drawing toolkit and a time-based loop</td><td>2–3 h</td><td>modules, delta time, clipping, Bresenham lines</td></tr>
+<tr><td>2</td><td><a href="lab02-map-player.html">Maps, the player, collision</a></td><td>A top-down map you can walk around</td><td>3 h</td><td>data-driven levels, parsing, sliding collision, unit tests</td></tr>
+<tr><td>3</td><td><a href="lab03-raycasting.html">Raycasting: first 3D view</a></td><td>Flat-shaded 3D walls</td><td>4–6 h</td><td>camera plane, DDA grid traversal, perspective projection</td></tr>
+<tr><td>4</td><td><a href="lab04-textures.html">Textures, floors, ceilings, light</a></td><td>Textured world with depth shading</td><td>3–4 h</td><td>texture mapping, floor casting, procedural generation</td></tr>
+<tr><td>5</td><td><a href="lab05-sprites.html">Sprites and the z-buffer</a></td><td>Monsters and pickups that stand in the world</td><td>3–4 h</td><td>billboards, depth buffer, painter's algorithm</td></tr>
+<tr><td>6</td><td><a href="lab06-combat.html">Combat: shooting, AI, HUD</a></td><td>A playable arena fight</td><td>4–5 h</td><td>game state, hitscan, state machines, borrowing</td></tr>
+<tr><td>7</td><td><a href="lab07-doors-levels.html">Doors, exit, multiple levels</a></td><td>The complete game with two levels</td><td>4–5 h</td><td>animation, parsing + validation, flood fill, regression tests</td></tr>
+<tr><td>8</td><td><a href="lab08-level-design.html">Designing your own levels</a></td><td>A level of your own, and a tool to check it</td><td>open-ended</td><td>level design, balancing, tooling, extension ideas</td></tr>
+<tr><td>9</td><td><a href="lab09-real-doom.html">How real Doom works</a></td><td>A WAD reader that draws a real Doom map</td><td>6–10 h</td><td>BSP, sectors, fixed-point, binary formats, determinism</td></tr>
+</table>
+
+<h2>Prerequisites</h2>
+<ul>
+<li>You can program in at least one language and are comfortable with loops, functions, arrays, structs and a little trigonometry (sine, cosine, vectors). Everything else is explained.</li>
+<li>Rust itself: read <a href="https://doc.rust-lang.org/book/">The Rust Programming Language</a> chapters 1–6 and 8–9 before lab 1, and chapter 4 (ownership) <em>carefully</em>. Skim chapters 7 and 10–11 when labs 1 and 2 mention modules, generics and tests. If you prefer learning by example, <a href="https://doc.rust-lang.org/rust-by-example/">Rust by Example</a> covers the same ground.</li>
+<li>A Linux/macOS/Windows machine with a desktop (the game opens a window). Under WSL you need WSLg. Installation is lab 0.</li>
+</ul>
+
+<h2>Getting unstuck without an assistant</h2>
+<p>A protocol to follow, in order:</p>
+<ol>
+<li><b>Read the compiler message from the top.</b> The first error is usually the real one; later ones are often fallout. Read the <code>help:</code> lines. Run <code>rustc --explain E0502</code> (use your code) for a full essay with examples.</li>
+<li><b>Look it up in the official docs.</b> <code>cargo doc --open</code> builds documentation for your own crate and all dependencies, offline. The standard library is at <a href="https://doc.rust-lang.org/std/">doc.rust-lang.org/std</a>, the window library at <a href="https://docs.rs/minifb">docs.rs/minifb</a>.</li>
+<li><b>Make the problem smaller.</b> Test a function with a tiny input in a <code>#[test]</code>. Hard-code a value. Draw the situation on paper with numbers.</li>
+<li><b>Make the invisible visible.</b> <code>dbg!(x)</code>, <code>eprintln!</code>, or draw a debug overlay on the screen (a red pixel where you think the hit point is).</li>
+<li><b>Change one thing at a time</b> and keep <code>git diff</code> small.</li>
+<li><b>Search the exact error text</b> in the <a href="https://users.rust-lang.org/">Rust users forum</a> or <a href="https://stackoverflow.com/questions/tagged/rust">Stack Overflow</a>. That is a legitimate and useful skill; just do it after steps 1–5.</li>
+</ol>
+<p>More detail, including the usual suspects for each kind of error, is in the <a href="appendix.html">appendix</a>.</p>
+
+<h2>Where the pieces end up</h2>
+<p>The finished project has this layout (matches <code>reference/</code> next to these pages):</p>
+<script type="text/plain" class="code" data-file="project layout">
+rustdoom/
+├── Cargo.toml
+├── levels/            <- every *.txt file here is a level, played in alphabetical order
+│   ├── e1m1.txt
+│   └── e1m2.txt
+└── src/
+    ├── main.rs        window, input, main loop, level loading
+    ├── fb.rs          framebuffer: pixels, rectangles, lines, colour helpers
+    ├── level.rs       map grid, parsing, validation, doors, collision
+    ├── player.rs      player state
+    ├── entity.rs      monsters, pickups, exit
+    ├── game.rs        game rules: movement, shooting, AI, level progression
+    ├── render.rs      raycaster, floor/ceiling, sprites
+    ├── textures.rs    procedurally generated textures
+    └── hud.rs         gun, status bar, screen tints
+</script>
+
+<h2>Documentation you will keep coming back to</h2>
+<table>
+<tr><th>What</th><th>Where</th></tr>
+<tr><td>The Rust book / examples / std</td><td><a href="https://doc.rust-lang.org/book/">book</a> · <a href="https://doc.rust-lang.org/rust-by-example/">by example</a> · <a href="https://doc.rust-lang.org/std/">std</a> · <a href="https://doc.rust-lang.org/cargo/">cargo book</a> · <a href="https://doc.rust-lang.org/error_codes/">compiler error index</a></td></tr>
+<tr><td>Window library</td><td><a href="https://docs.rs/minifb">docs.rs/minifb</a> · <a href="https://github.com/emoon/rust_minifb">source and examples</a></td></tr>
+<tr><td>Raycasting</td><td><a href="https://lodev.org/cgtutor/raycasting.html">Lode's Computer Graphics Tutorial: Raycasting</a> (the classic; read it after lab 3, or before if you want a second explanation)</td></tr>
+<tr><td>Real Doom</td><td><a href="https://fabiensanglard.net/gebbdoom/">Game Engine Black Book: DOOM</a> · <a href="https://doomwiki.org/">Doom Wiki</a> · <a href="https://github.com/id-Software/DOOM">original source</a></td></tr>
+<tr><td>Game architecture</td><td><a href="https://gameprogrammingpatterns.com/">Game Programming Patterns</a> (free online) · <a href="https://gafferongames.com/post/fix_your_timestep/">Fix Your Timestep</a></td></tr>
+</table>
+
+<h2>Progress</h2>
+<ul class="tasks">
+<li><label><input type="checkbox" data-id="l0"> Lab 0 – window</label></li>
+<li><label><input type="checkbox" data-id="l1"> Lab 1 – loop and framebuffer</label></li>
+<li><label><input type="checkbox" data-id="l2"> Lab 2 – map and player</label></li>
+<li><label><input type="checkbox" data-id="l3"> Lab 3 – raycasting</label></li>
+<li><label><input type="checkbox" data-id="l4"> Lab 4 – textures</label></li>
+<li><label><input type="checkbox" data-id="l5"> Lab 5 – sprites</label></li>
+<li><label><input type="checkbox" data-id="l6"> Lab 6 – combat</label></li>
+<li><label><input type="checkbox" data-id="l7"> Lab 7 – doors and levels</label></li>
+<li><label><input type="checkbox" data-id="l8"> Lab 8 – my own level</label></li>
+<li><label><input type="checkbox" data-id="l9"> Lab 9 – real Doom</label></li>
+</ul>
+<noscript><p class="warn">Code blocks in these pages are rendered by a small script (<code>labs.js</code>). Enable JavaScript for local files, or open the pages in a browser that allows it.</p></noscript>
+</main>
+</body>
+</html>

@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lab 3 – Raycasting: the first 3D view</title>
+<link rel="stylesheet" href="style.css">
+<script src="labs.js" defer></script>
+</head>
+<body>
+<nav class="top"><a href="index.html">Index</a><a href="lab02-map-player.html">← Lab 2</a><a href="lab04-textures.html">Lab 4 →</a></nav>
+<main>
+<h1>Lab 3 – Raycasting: the first 3D view</h1>
+<p class="meta">Time: 4–6 hours (this is the intellectual core of the series) · New Rust: <code>Option</code> returns, loops with early <code>continue</code> · New idea: camera plane, DDA grid traversal, perspective projection</p>
+
+<div class="box goal"><span class="tag">Goal</span>
+Render a 3D view of your map. For each of the 320 screen columns, shoot one ray from the player into the map, find the wall it hits, and draw a vertical strip whose height depends on the distance. Walls are flat-coloured for now, darker with distance, and darker on north/south faces to give a sense of light. <kbd>Tab</kbd> toggles between this view and the top-down map.
+</div>
+
+<h2>Concepts</h2>
+
+<h3>1. The camera</h3>
+<p>Draw this in your notebook: the top-down map, the player at P, a direction vector <b>D</b> = (cos θ, sin θ) of length 1, and a line segment (the <b>camera plane</b>) perpendicular to D, centred one unit in front of the player. The segment is the "screen" seen from above, and its half-length is <code>FOV</code> = 0.66. With <code>C</code> = (−D.y, D.x) · 0.66 as the vector from the centre of the screen to its right edge, a screen column <code>x</code> of <code>W</code> corresponds to</p>
+<p style="margin-left:2rem"><code>cameraX = 2·x / W − 1</code>  (from −1 at the left edge to +1 at the right)<br>
+<code>ray = D + C · cameraX</code></p>
+<p>Half field of view = atan(0.66) ≈ 33°, so about 66° in total. Larger plane length = wider FOV. Check: at <code>x = W/2</code>, <code>cameraX = 0</code>, so the ray equals D (straight ahead). Note that <code>ray</code> is <em>not</em> a unit vector, and that's fine: its component along D is always exactly 1.</p>
+
+<h3>2. Finding the wall: DDA (digital differential analyser)</h3>
+<p>The ray starts inside some cell. Walls are cell-sized, so we only need to look at cells the ray passes through, and we can jump from grid line to grid line instead of marching in small steps:</p>
+<ol>
+<li>Let the ray be <code>P + t·R</code>. How far in <code>t</code> to travel between two vertical grid lines? The x-component of the ray changes by <code>R.x</code> per unit t, so the next vertical line is <code>1/|R.x|</code> away: <code>Δx = |1 / R.x|</code>. Likewise <code>Δy = |1 / R.y|</code>. Horizontal rays (<code>R.x == 0</code>) never cross vertical lines: use infinity.</li>
+<li>Distance in t to the <em>first</em> vertical line: if R.x &lt; 0 it is <code>(P.x − mapX)·Δx</code>, otherwise <code>(mapX + 1 − P.x)·Δx</code> (<code>mapX</code> = floor(P.x)). Same for y. Call these <code>sideX</code> and <code>sideY</code>.</li>
+<li>Loop: whichever of <code>sideX</code>, <code>sideY</code> is smaller is the next grid line the ray reaches. Step into the next cell on that axis (<code>mapX += stepX</code> or <code>mapY += stepY</code>), then add Δ to that side distance. Remember which axis you crossed (<code>x_side</code>).</li>
+<li>If the new cell is solid, stop.</li>
+</ol>
+<p>When you stop, the distance to the wall is the side distance you added <em>before</em> adding Δ; since you already added it, <code>t = sideX − Δx</code> (if you last stepped in x) or <code>t = sideY − Δy</code>. Convince yourself with the diagram: <code>sideX</code> now points to the <em>next</em> line after the wall, one Δ too far.</p>
+<p>Take a pencil and trace by hand: P = (1.5, 1.5), R = (1, 0.5), a wall at column 4. How many iterations? Which axis does each iteration step along? What is t at the end? Reading: <a href="https://lodev.org/cgtutor/raycasting.html">Lode's tutorial</a> has the same derivation with pictures; read it <em>after</em> you have tried.</p>
+
+<h3>3. Why <code>t</code> is already "fisheye-free"</h3>
+<p>The ray vector's component along D is always 1, so <code>t</code> is the distance measured <em>along the viewing direction</em>, not the straight-line distance. Flat walls seen head-on get constant height across the screen; that is exactly what perspective projection should do. If you used the true Euclidean distance (<code>t·|R|</code>), walls would bulge in the middle, the "fisheye". You will see this in exercise 1.</p>
+
+<h3>4. Column height</h3>
+<p>Perspective: apparent size is inversely proportional to distance. A wall one unit tall at distance t occupies <code>H / t</code> pixels, centred on the horizon <code>H/2</code>: from <code>H/2 − lineH/2</code> to <code>H/2 + lineH/2</code>. At t = 1 it fills the screen. Clip to the screen: lineH can be larger than H.</p>
+
+<h3>5. Cheap lighting</h3>
+<p>Brightness falls off with distance: <code>1 / (1 + 0.18·t)</code>. North/south faces (where the ray crossed a horizontal grid line, i.e. <code>x_side == false</code>) are multiplied by 0.7. A wall looks like it is lit from one side, and corners become visible. Real Doom did exactly this with its "light levels" per sector and also darkened walls with distance via colormap tables.</p>
+
+<h2>Tasks</h2>
+
+<h3>3.1 <code>cast_ray</code></h3>
+<p>Create <code>src/render.rs</code>. Define</p>
+<ul>
+<li><code>pub const FOV: f32 = 0.66;</code></li>
+<li><code>pub struct Hit { pub dist: f32, pub cell: u8, pub x_side: bool }</code></li>
+<li><code>pub fn cast_ray(level: &amp;Level, ox: f32, oy: f32, dx: f32, dy: f32) -&gt; Option&lt;Hit&gt;</code> implementing the DDA above. Limit the loop to <code>level.w + level.h + 2</code> iterations as a safety net (return <code>None</code> if the ray escapes: it cannot in a closed map, but a bug should not hang the game).</li>
+</ul>
+<details><summary>Hint 1 – infinities</summary>
+<p><code>f32::INFINITY</code> works in comparisons and arithmetic: <code>sideX &lt; sideY</code> is simply false if <code>sideX</code> is infinite. But careful with <code>0 * INFINITY = NaN</code>. When does your first-line formula multiply by infinity? (Only when R.x == 0, and then the first factor is positive.) Check the formulas against this.</p>
+</details>
+<details><summary>Hint 2 – deferred initialisation</summary>
+<p>You need to know which axis you stepped on after the <code>if/else</code>. <code>let x_side;</code> (type inferred) assigned in both branches is legal Rust. Alternatively compute <code>let x_side = sdx &lt; sdy;</code> first, then act on it.</p>
+</details>
+<details class="solution"><summary>Reference solution – cast_ray</summary>
+<script type="text/plain" class="code" data-file="src/render.rs (part 1)">
+use crate::fb::{rgb, shade, Framebuffer};
+use crate::level::Level;
+use crate::player::Player;
+
+/// Length of the camera plane relative to the direction vector. 0.66 gives about a 66 degree field of view.
+pub const FOV: f32 = 0.66;
+
+pub struct Hit {
+    pub dist: f32,    // perpendicular distance to the wall (no fisheye)
+    pub cell: u8,     // which wall type was hit
+    pub x_side: bool, // true if we crossed a vertical grid line (hit a west/east-facing wall)
+}
+
+/// DDA grid traversal: step from cell border to cell border until a wall is hit.
+pub fn cast_ray(level: &Level, ox: f32, oy: f32, dx: f32, dy: f32) -> Option<Hit> {
+    let mut mx = ox.floor() as i32;
+    let mut my = oy.floor() as i32;
+    // distance (in units of the ray) between two vertical / two horizontal grid lines
+    let ddx = if dx == 0.0 { f32::INFINITY } else { (1.0 / dx).abs() };
+    let ddy = if dy == 0.0 { f32::INFINITY } else { (1.0 / dy).abs() };
+    // step direction and distance to the first grid line on each axis
+    let (step_x, mut sdx) = if dx < 0.0 {
+        (-1, (ox - mx as f32) * ddx)
+    } else {
+        (1, (mx as f32 + 1.0 - ox) * ddx)
+    };
+    let (step_y, mut sdy) = if dy < 0.0 {
+        (-1, (oy - my as f32) * ddy)
+    } else {
+        (1, (my as f32 + 1.0 - oy) * ddy)
+    };
+
+    for _ in 0..(level.w + level.h + 2) {
+        let x_side;
+        if sdx < sdy {
+            sdx += ddx;
+            mx += step_x;
+            x_side = true;
+        } else {
+            sdy += ddy;
+            my += step_y;
+            x_side = false;
+        }
+        let c = level.cell(mx, my);
+        if c != 0 {
+            // we already added one delta too many to the axis we stepped on
+            let dist = if x_side { sdx - ddx } else { sdy - ddy };
+            return Some(Hit { dist, cell: c, x_side });
+        }
+    }
+    None
+}
+</script>
+</details>
+
+<h3>3.2 <code>render_world</code></h3>
+<p>Write <code>pub fn render_world(fb: &amp;mut Framebuffer, level: &amp;Level, p: &amp;Player)</code>:</p>
+<ol>
+<li>Fill the top half of the framebuffer with a dark ceiling colour and the bottom half with a floor colour (write pixels directly into <code>fb.pixels</code>; it is much faster than calling <code>set</code> 64,000 times).</li>
+<li>Compute D and the plane C from <code>p.angle</code>.</li>
+<li>For each column x compute the ray, call <code>cast_ray</code>, and if there is a hit: compute <code>line_h</code>, the top and bottom pixel rows (clipped), a colour by wall type (<code>1</code>→brick red, <code>2</code>→grey, <code>3</code>→blue, anything else→yellow), apply <code>shade</code> with the light formula from concept 5, and fill the column.</li>
+</ol>
+<details class="solution"><summary>Reference solution – render_world</summary>
+<script type="text/plain" class="code" data-file="src/render.rs (part 2)">
+pub fn render_world(fb: &mut Framebuffer, level: &Level, p: &Player) {
+    let (w, h) = (fb.w, fb.h);
+
+    // ceiling and floor: flat colours for now
+    for y in 0..h {
+        let c = if y < h / 2 { rgb(40, 40, 55) } else { rgb(70, 65, 60) };
+        for x in 0..w {
+            fb.pixels[y * w + x] = c;
+        }
+    }
+
+    let (dirx, diry) = (p.angle.cos(), p.angle.sin());
+    let (plx, ply) = (-diry * FOV, dirx * FOV); // camera plane, perpendicular to the direction
+
+    for x in 0..w {
+        let cam = 2.0 * x as f32 / w as f32 - 1.0; // -1 (left edge) .. +1 (right edge)
+        let rdx = dirx + plx * cam;
+        let rdy = diry + ply * cam;
+        if let Some(hit) = cast_ray(level, p.x, p.y, rdx, rdy) {
+            let line_h = (h as f32 / hit.dist.max(0.0001)) as i32;
+            let top = (h as i32 / 2 - line_h / 2).max(0);
+            let bottom = (h as i32 / 2 + line_h / 2).min(h as i32 - 1);
+
+            let base = match hit.cell {
+                1 => rgb(170, 60, 40),
+                2 => rgb(110, 110, 120),
+                3 => rgb(50, 90, 150),
+                _ => rgb(200, 160, 30),
+            };
+            let side_dim = if hit.x_side { 1.0 } else { 0.7 };
+            let light = (1.0 / (1.0 + hit.dist * 0.18)).clamp(0.12, 1.0) * side_dim;
+            let c = shade(base, light);
+            for y in top..=bottom {
+                fb.pixels[y as usize * w + x] = c;
+            }
+        }
+    }
+}
+</script>
+</details>
+
+<h3>3.3 Wire it up</h3>
+<p>In <code>main.rs</code> add <code>mod render;</code> and a <code>bool topdown</code>. Toggle it with <kbd>Tab</kbd> (<code>window.is_key_pressed(Key::Tab, KeyRepeat::No)</code>; import <code>KeyRepeat</code>), and call either <code>draw_topdown</code> or <code>render::render_world</code>.</p>
+<details class="solution"><summary>Reference solution – the changed loop</summary>
+<script type="text/plain" class="code" data-file="src/main.rs (loop body, lab 3)">
+    let mut topdown = false;
+    // ... inside `while window.is_open() ...`:
+        if window.is_key_pressed(Key::Tab, KeyRepeat::No) {
+            topdown = !topdown;
+        }
+        update_player(&mut player, &level, &window, dt);
+        if topdown {
+            draw_topdown(&mut fb, &level, &player);
+        } else {
+            render::render_world(&mut fb, &level, &player);
+        }
+</script>
+</details>
+
+<h3>3.4 Make the rays visible (debug view)</h3>
+<p>This is the single most useful debugging technique in graphics: draw what the algorithm is "thinking". In <code>draw_topdown</code>, for every 8th screen column compute the ray and the hit (<code>cast_ray</code>), and draw a faint line from the player to <code>P + dist·ray</code> (scaled by <code>TILE</code>). With the player turning you should see a fan of lines that ends exactly at wall surfaces. If the fan is wrong, the 3D view will be wrong, and now you can <em>see</em> why.</p>
+
+<h3>3.5 Tests</h3>
+<p>Ray casting is pure maths: test it. At the bottom of <code>render.rs</code>:</p>
+<script type="text/plain" class="code" data-file="src/render.rs (tests)">
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn level() -> Level {
+        Level::parse("t", "######\n#P...#\n######").unwrap()
+    }
+
+    #[test]
+    fn ray_east_hits_far_wall() {
+        let hit = cast_ray(&level(), 1.5, 1.5, 1.0, 0.0).unwrap();
+        assert!((hit.dist - 3.5).abs() < 1e-4, "dist was {}", hit.dist);
+        assert!(hit.x_side);
+    }
+
+    #[test]
+    fn ray_north_hits_near_wall() {
+        let hit = cast_ray(&level(), 1.5, 1.5, 0.0, -1.0).unwrap();
+        assert!((hit.dist - 0.5).abs() < 1e-4, "dist was {}", hit.dist);
+        assert!(!hit.x_side);
+    }
+
+    #[test]
+    fn diagonal_ray_reports_distance_in_ray_units() {
+        // from (1.5, 1.5) heading (1, -1): reaches the north wall after 0.5 ray units
+        let hit = cast_ray(&level(), 1.5, 1.5, 1.0, -1.0).unwrap();
+        assert!((hit.dist - 0.5).abs() < 1e-4, "dist was {}", hit.dist);
+    }
+}
+</script>
+<p>Work out on paper <em>why</em> each expected value is right before running <code>cargo test</code>. Add a test for a ray going west and one going south.</p>
+
+<div class="box check"><span class="tag">Checkpoint</span>
+<ul class="tasks">
+<li><label><input type="checkbox" data-id="c1"> Tests pass.</label></li>
+<li><label><input type="checkbox" data-id="c2"> Walls are straight, vertical, with no bulging, and the pillar looks like a pillar. Corners show a clear brightness change.</label></li>
+<li><label><input type="checkbox" data-id="c3"> Turning right (<kbd>→</kbd>) makes the scene rotate to the left, as it should. If mirrored, your plane vector has the wrong sign.</label></li>
+<li><label><input type="checkbox" data-id="c4"> Standing very close to a wall does not crash or freeze. Walking against a wall never shows a gap.</label></li>
+<li><label><input type="checkbox" data-id="c5"> The top-down debug fan agrees with the 3D view.</label></li>
+<li><label><input type="checkbox" data-id="c6"> You can explain, without looking, why <code>dist = sdx - ddx</code>.</label></li>
+</ul>
+</div>
+
+<div class="box warn"><span class="tag">Common bugs</span>
+<ul>
+<li><b>Mirrored world:</b> the plane is <code>(diry, -dirx)·FOV</code> instead of <code>(-diry, dirx)·FOV</code>.</li>
+<li><b>Stripes or holes in walls:</b> using <code>step_y</code> with the x distance (copy/paste of the x branch).</li>
+<li><b>Bulging walls:</b> you used <code>(rdx²+rdy²).sqrt() * dist</code> as distance.</li>
+<li><b>Panic: index out of bounds</b> in <code>fb.pixels[...]</code>: <code>top</code>/<code>bottom</code> not clipped; <code>as usize</code> of a negative number.</li>
+<li><b>Black screen:</b> the start position is inside a wall, or you did not call <code>render_world</code> (check the Tab state).</li>
+</ul>
+</div>
+
+<h2>Exercises</h2>
+<ol>
+<li><b>Fisheye on purpose.</b> Multiply the distance by the ray's length. Describe what changes. Revert.</li>
+<li><b>Change FOV</b> to 0.3, 1.0, 1.5. What does each look like? Which feels like Doom? (Doom's horizontal FOV is 90° for a 4:3 screen, which is a plane length of 1.0.)</li>
+<li><b>Resolution.</b> Change <code>W</code>/<code>H</code> to 640×400 and 160×100. How does the frame time change? What is the relationship between frame time and number of columns? Between frame time and number of pixels?</li>
+<li><b>Count the work.</b> How many cells does a ray typically visit in the test map? Print the average number of DDA steps per frame. Compare with a "marching" approach that advances 0.01 units per step.</li>
+<li><b>Different wall height.</b> Make walls 1.5× as tall. Think first: what changes, the top, the bottom, or both?</li>
+<li><b>Reading:</b> After finishing, read Lode's tutorial and compare his variable names with yours. Where does his approach differ?</li>
+</ol>
+
+<div class="box lesson"><span class="tag">Lesson for work</span>
+<b>Don't iterate over the whole space; jump between the interesting events.</b> DDA visits only the cells a ray crosses, not every pixel along it. The same idea powers event-driven simulation, sweep-line algorithms and efficient scheduling: ask <em>"what is the next thing that happens?"</em> rather than "what is true at every tick?". And: <b>draw your algorithm's internal state.</b> The debug fan is cheap, and visual debugging is the fastest route to an intuition that no amount of reading provides.
+</div>
+
+<nav class="bottom"><a href="lab02-map-player.html">← Lab 2</a><a href="lab04-textures.html">Lab 4: Textures, floors and ceilings →</a></nav>
+</main>
+</body>
+</html>
